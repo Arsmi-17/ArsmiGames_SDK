@@ -55,6 +55,13 @@ mergeInto(LibraryManager.library, {
       window.GameHubBridge.on("gamehub:screen:set", function (payload) {
         window.__gameHubUnitySend("OnGameHubFullscreen", payload);
       });
+      // The player left during play, and where focus is. Absent on an SDK older than 2.6.0.
+      if (window.GameHubBridge.onPause) window.GameHubBridge.onPause(function (payload) {
+        window.__gameHubUnitySend("OnGameHubPause", payload);
+      });
+      if (window.GameHubBridge.onFocusChange) window.GameHubBridge.onFocusChange(function (payload) {
+        window.__gameHubUnitySend("OnGameHubFocus", payload);
+      });
       window.GameHubBridge.on("gamehub:user:state", function (payload) {
         window.__gameHubUnitySend("OnGameHubUserState", payload);
       });
@@ -75,6 +82,10 @@ mergeInto(LibraryManager.library, {
       });
       window.GameHubBridge.pocket.onInput(function (payload) {
         window.__gameHubUnitySend("OnGameHubPocketInput", payload);
+      });
+      // Absent when the page carries an older gamehub-sdk.js than this package.
+      if (window.GameHubBridge.pocket.onMotion) window.GameHubBridge.pocket.onMotion(function (payload) {
+        window.__gameHubUnitySend("OnGameHubPocketMotion", payload);
       });
       window.GameHubBridge.pocket.onPlayerJoined(function (payload) {
         window.__gameHubUnitySend("OnGameHubPocketPlayerJoined", payload);
@@ -174,6 +185,12 @@ mergeInto(LibraryManager.library, {
     window.GameHubBridge && window.GameHubBridge.setMuted(!!muted);
   },
 
+  /** Real play started or stopped, so the SDK knows when leaving the page should pause it. */
+  GameHubBridge_SetPlaying: function (playing, pauseOnBlur) {
+    if (!window.GameHubBridge || !window.GameHubBridge.setPlaying) return;
+    window.GameHubBridge.setPlaying(!!playing, { pauseOnBlur: !!pauseOnBlur });
+  },
+
   /**
    * C# answering for a platform message this file handed it.
    *
@@ -249,6 +266,14 @@ mergeInto(LibraryManager.library, {
     } else {
       window.GameHubBridge.pocket.setSeatState(payload.slot, payload.screen, payload.data);
     }
+  },
+
+  /** Slot 0 means every phone. */
+  GameHubBridge_PocketVibrate: function (slot, ms) {
+    var pocket = window.GameHubBridge && window.GameHubBridge.pocket;
+    if (!pocket || !pocket.vibrate) return;
+    if (slot > 0) pocket.vibrateSeat(slot, ms);
+    else pocket.vibrate(ms);
   },
 
   GameHubBridge_LeaderboardDefine: function (jsonPtr) {

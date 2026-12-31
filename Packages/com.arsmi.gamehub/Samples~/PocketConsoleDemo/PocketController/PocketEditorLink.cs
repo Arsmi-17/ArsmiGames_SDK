@@ -201,6 +201,7 @@ namespace Arsmi.GameHub.PocketHarness
                     switch (frame.method)
                     {
                         case "OnGameHubPocketInput": Bridge.OnGameHubPocketInput(frame.json); break;
+                        case "OnGameHubPocketMotion": Bridge.OnGameHubPocketMotion(frame.json); break;
                         case "OnGameHubPocketPlayerJoined": Bridge.OnGameHubPocketPlayerJoined(frame.json); break;
                         case "OnGameHubPocketPlayerReconnected": Bridge.OnGameHubPocketPlayerReconnected(frame.json); break;
                         case "OnGameHubPocketPlayerLeft": Bridge.OnGameHubPocketPlayerLeft(frame.json); break;

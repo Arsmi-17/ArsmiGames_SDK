@@ -11,6 +11,7 @@ public class GameHubBridge : MonoBehaviour
     [DllImport("__Internal")] private static extern void GameHubBridge_DeclareDevices(string json);
     [DllImport("__Internal")] private static extern void GameHubBridge_RequestLogin(string reason);
     [DllImport("__Internal")] private static extern void GameHubBridge_SetMuted(int muted);
+    [DllImport("__Internal")] private static extern void GameHubBridge_SetPlaying(int playing, int pauseOnBlur);
     [DllImport("__Internal")] private static extern void GameHubBridge_ReportWiring(string json);
     [DllImport("__Internal")] private static extern void GameHubBridge_Ack(string eventName, int handled);
     [DllImport("__Internal")] private static extern void GameHubBridge_ChallengeReady(string json);
@@ -19,6 +20,7 @@ public class GameHubBridge : MonoBehaviour
     [DllImport("__Internal")] private static extern void GameHubBridge_PocketReady(string json);
     [DllImport("__Internal")] private static extern void GameHubBridge_PocketSchema(string json);
     [DllImport("__Internal")] private static extern void GameHubBridge_PocketState(string json);
+    [DllImport("__Internal")] private static extern void GameHubBridge_PocketVibrate(int slot, int ms);
     [DllImport("__Internal")] private static extern void GameHubBridge_LeaderboardDefine(string json);
     [DllImport("__Internal")] private static extern void GameHubBridge_LeaderboardScore(string json);
     [DllImport("__Internal")] private static extern void GameHubBridge_DataSetItem(string key, string value);
@@ -92,7 +94,8 @@ public class GameHubBridge : MonoBehaviour
             $"\"ads\":{Bool(OnAdFinished != null)}," +
             $"\"commercialBreak\":{Bool(OnCommercialBreakFinished != null)}," +
             $"\"leaderboard\":{Bool(_definedLeaderboard)}," +
-            $"\"pocket\":{Bool(OnPocketInput != null)}" +
+            $"\"pocket\":{Bool(OnPocketInput != null || OnPocketMotion != null)}," +
+            $"\"pause\":{Bool(OnPauseRequested != null && _calledSetPlaying)}" +
             "}";
 
 #if UNITY_WEBGL && !UNITY_EDITOR
@@ -193,6 +196,71 @@ public class GameHubBridge : MonoBehaviour
         Debug.Log($"[GameHubBridge] SetMuted {muted}");
 #endif
         OnMuteChanged?.Invoke(muted, false);
+    }
+
+    // ---- When the player looks away ---------------------------------------------
+    //
+    // With Run In Background on, a WebGL build keeps playing when the player switches tab,
+    // minimises the browser or clicks the page around the game. Good for testing; for a player
+    // it is a game over they never got to play.
+    //
+    // Call SetPlaying(true) when real play starts and SetPlaying(false) on menus and results.
+    // OnPauseRequested then fires only during play: show your pause screen and stop the clock,
+    // and resume when the player presses your resume button. Nothing resumes on its own.
+    //
+    // A hidden tab is also muted for you, on every screen, with no code: the SDK suspends the
+    // page's audio, which is all of Unity's sound. IsMuted and OnMuteChanged are not touched,
+    // because the player did not choose it.
+
+    private bool _calledSetPlaying;
+
+    /// <summary>True between SetPlaying(true) and SetPlaying(false).</summary>
+    public bool IsPlaying { get; private set; }
+
+    /// <summary>False while the tab is hidden or the browser minimised.</summary>
+    public bool IsPageVisible { get; private set; } = true;
+
+    /// <summary>False while the player has clicked outside the game.</summary>
+    public bool IsPageFocused { get; private set; } = true;
+
+    /// <summary>The player left during play. The reason is "hidden" (tab switched or browser
+    /// minimised) or "blur" (clicked outside the game). Pause, and wait for the player.</summary>
+    public event System.Action<string> OnPauseRequested;
+
+    /// <summary>The page was hidden or shown, or focus moved: (visible, focused).</summary>
+    public event System.Action<bool, bool> OnPageFocusChanged;
+
+    /// <summary>Say whether real play is running. pauseOnBlur: false for games played on
+    /// Pocket Console phones, which keep working while the page is out of focus. A hidden tab
+    /// pauses either way.</summary>
+    public void SetPlaying(bool playing, bool pauseOnBlur = true)
+    {
+        IsPlaying = playing;
+        // Pause is a publish requirement: a subscribed OnPauseRequested AND a game that says
+        // when play runs. The first round usually starts long after the report at load, so
+        // report again the first time, or Studio would assess the game as not pausing.
+        if (playing && !_calledSetPlaying)
+        {
+            _calledSetPlaying = true;
+            ReportWiring();
+        }
+#if UNITY_WEBGL && !UNITY_EDITOR
+        GameHubBridge_SetPlaying(playing ? 1 : 0, pauseOnBlur ? 1 : 0);
+#else
+        Debug.Log($"[GameHubBridge] SetPlaying {playing} (pauseOnBlur {pauseOnBlur})");
+#endif
+    }
+
+    public void OnGameHubPause(string json)
+    {
+        OnPauseRequested?.Invoke(ReadJsonString(json, "reason") ?? "blur");
+    }
+
+    public void OnGameHubFocus(string json)
+    {
+        IsPageVisible = ReadJsonBool(json, "visible");
+        IsPageFocused = ReadJsonBool(json, "focused");
+        OnPageFocusChanged?.Invoke(IsPageVisible, IsPageFocused);
     }
 
     /// <summary>The platform's volume button. Mute your AudioListener here.</summary>
@@ -346,6 +414,30 @@ public class GameHubBridge : MonoBehaviour
         }
 
         SendPocketState(slot.ToString(System.Globalization.CultureInfo.InvariantCulture), screen, dataJson);
+    }
+
+    /// <summary>Buzz every phone, for at most 1000 ms. iPhones ignore it.</summary>
+    public void PocketVibrate(int ms) => SendPocketVibrate(0, ms);
+
+    /// <summary>Buzz one phone.</summary>
+    public void PocketSeatVibrate(int slot, int ms)
+    {
+        if (slot < 1)
+        {
+            Debug.LogWarning($"[GameHubBridge] PocketSeatVibrate ignored: slot must be 1 or more, got {slot}.");
+            return;
+        }
+        SendPocketVibrate(slot, ms);
+    }
+
+    // Slot 0 crosses to the .jslib as "every seat": an int cannot be null.
+    private void SendPocketVibrate(int slot, int ms)
+    {
+#if UNITY_WEBGL && !UNITY_EDITOR
+        GameHubBridge_PocketVibrate(slot, ms);
+#else
+        Debug.Log($"[GameHubBridge] PocketVibrate slot={slot} ms={ms}");
+#endif
     }
 
     /// <summary>
@@ -1173,6 +1265,29 @@ public class GameHubBridge : MonoBehaviour
     /// <summary>A control was pressed on a player's phone. Raw JSON: the schema is yours.</summary>
     public event System.Action<string> OnPocketInput;
 
+    /// <summary>
+    /// Where a phone is pointing, in motion mode. See <see cref="OnPocketMotion"/>.
+    /// </summary>
+    public struct PocketMotion
+    {
+        /// <summary>The seat, from 1.</summary>
+        public int playerSlot;
+        /// <summary>-1 at the left edge of the screen, 1 at the right edge.</summary>
+        public float x;
+        /// <summary>-1 at the bottom, 1 at the top. A raised phone goes beyond.</summary>
+        public float y;
+        /// <summary>How fast the phone is turning, in degrees per second.</summary>
+        public float speed;
+        /// <summary>Milliseconds on that phone's own clock. Only for the time between two readings.</summary>
+        public double at;
+    }
+
+    /// <summary>
+    /// A phone moved. Arrives up to 60 times a second for each phone, so do
+    /// little in here: keep the latest reading, and act on it in Update.
+    /// </summary>
+    public event System.Action<PocketMotion> OnPocketMotion;
+
     /// <summary>A phone joined.</summary>
     public event System.Action<string> OnPocketPlayerJoined;
 
@@ -1188,6 +1303,18 @@ public class GameHubBridge : MonoBehaviour
     // Same story as the challenge handlers above: the input arrived and stopped at a log line,
     // so Pocket Console was listed as a Unity feature that no Unity game could actually use.
     public void OnGameHubPocketInput(string json) => OnPocketInput?.Invoke(json ?? "{}");
+    public void OnGameHubPocketMotion(string json)
+    {
+        if (OnPocketMotion == null || string.IsNullOrEmpty(json)) return;
+        OnPocketMotion(new PocketMotion
+        {
+            playerSlot = (int)(ReadJsonNumber(json, "playerSlot") ?? 0),
+            x = (float)(ReadJsonNumber(json, "x") ?? 0),
+            y = (float)(ReadJsonNumber(json, "y") ?? 0),
+            speed = (float)(ReadJsonNumber(json, "speed") ?? 0),
+            at = ReadJsonNumber(json, "at") ?? 0,
+        });
+    }
     public void OnGameHubPocketPlayerJoined(string json) => OnPocketPlayerJoined?.Invoke(json ?? "{}");
     public void OnGameHubPocketPlayerReconnected(string json) => OnPocketPlayerReconnected?.Invoke(json ?? "{}");
     public void OnGameHubPocketPlayerLeft(string json) => OnPocketPlayerLeft?.Invoke(json ?? "{}");

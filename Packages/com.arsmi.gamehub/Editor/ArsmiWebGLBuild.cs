@@ -9,6 +9,95 @@ using UnityEngine;
 
 namespace ArsmiGames.EditorTools
 {
+    [Serializable]
+    internal sealed class ArsmiProjectBuildSettings
+    {
+        public string outputPath = "";
+        public string orientation = "";
+    }
+
+    internal static class ArsmiProjectBuildPreferences
+    {
+        private static string ProjectRoot => Directory.GetParent(Application.dataPath).FullName;
+        private static string SettingsPath => Path.Combine(ProjectRoot, "UserSettings", "ArsmiBuild.json");
+
+        // EditorPrefs belongs to the Editor installation. The old unqualified keys made a
+        // build of one game suggest another game's output and orientation. UserSettings is
+        // private to this Unity project and survives a Library cache clean.
+        private static ArsmiProjectBuildSettings Load()
+        {
+            try
+            {
+                if (File.Exists(SettingsPath))
+                    return JsonUtility.FromJson<ArsmiProjectBuildSettings>(File.ReadAllText(SettingsPath))
+                           ?? new ArsmiProjectBuildSettings();
+            }
+            catch (Exception error)
+            {
+                Debug.LogWarning($"[Arsmi] Could not read project build settings: {error.Message}");
+            }
+            return new ArsmiProjectBuildSettings();
+        }
+
+        private static void Save(ArsmiProjectBuildSettings settings)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath));
+            File.WriteAllText(SettingsPath, JsonUtility.ToJson(settings, true));
+        }
+
+        public static string BuildPath()
+        {
+            // The size record is written by both Unity's Build button and the Arsmi button.
+            // Reuse its last output first so the next build keeps Unity's incremental path.
+            var recorded = ArsmiBuildSizeRecord.Load()?.outputPath;
+            if (!string.IsNullOrWhiteSpace(recorded) && Directory.Exists(recorded)) return recorded;
+
+            var saved = Load().outputPath;
+            if (!string.IsNullOrWhiteSpace(saved)) return saved;
+
+            var unityPath = EditorUserBuildSettings.GetBuildLocation(BuildTarget.WebGL);
+            if (!string.IsNullOrWhiteSpace(unityPath))
+                return Path.GetFullPath(Path.IsPathRooted(unityPath)
+                    ? unityPath : Path.Combine(ProjectRoot, unityPath));
+
+            return Path.Combine(ProjectRoot, "Builds", "WebGL");
+        }
+
+        public static void SaveBuildPath(string path)
+        {
+            var settings = Load();
+            settings.outputPath = path;
+            Save(settings);
+            EditorUserBuildSettings.SetBuildLocation(BuildTarget.WebGL, path);
+        }
+
+        public static Orientation GetOrientation()
+        {
+            var saved = Load().orientation;
+            if (Enum.TryParse(saved, true, out Orientation chosen)) return chosen;
+
+            // Preserve each project's last built shape when moving away from the old shared key.
+            var output = ArsmiBuildSizeRecord.Load()?.outputPath;
+            var index = string.IsNullOrWhiteSpace(output) ? "" : Path.Combine(output, "index.html");
+            if (File.Exists(index))
+            {
+                var match = Regex.Match(File.ReadAllText(index),
+                    "<html\\b[^>]*\\bdata-orientation=\"([^\"]+)\"", RegexOptions.IgnoreCase);
+                if (match.Success && Enum.TryParse(match.Groups[1].Value, true, out chosen))
+                    return chosen;
+            }
+
+            return Orientation.Landscape;
+        }
+
+        public static void SaveOrientation(Orientation orientation)
+        {
+            var settings = Load();
+            settings.orientation = orientation.ToString();
+            Save(settings);
+        }
+    }
+
     /// <summary>
     /// Makes a platform-ready WebGL build, and makes a broken one impossible.
     ///
@@ -53,9 +142,6 @@ namespace ArsmiGames.EditorTools
     {
         public const string Template = "PROJECT:ArsmiGames";
         public const string SdkFile = "gamehub-sdk.js";
-
-        /// <summary>The orientation the next build should be stamped with. Set by the menu.</summary>
-        public const string OrientationKey = "Arsmi.BuildOrientation";
 
         public int callbackOrder => 0;
 
@@ -263,12 +349,7 @@ namespace ArsmiGames.EditorTools
             // branch here. Landscape remains what an unset or unreadable pref means: it is what
             // every build made before Auto existed got, and a default that changed under a
             // developer would reshape their next build without their asking.
-            return Enum.TryParse<Orientation>(
-                EditorPrefs.GetString(OrientationKey, nameof(Orientation.Landscape)),
-                ignoreCase: true,
-                out var stored)
-                ? stored
-                : Orientation.Landscape;
+            return ArsmiProjectBuildPreferences.GetOrientation();
         }
 
         /// <summary>The SDK's self-reported version, for error messages. "unknown" if absent.</summary>
@@ -294,8 +375,6 @@ namespace ArsmiGames.EditorTools
 
     public static class ArsmiBuild
     {
-        private const string LastPathKey = "Arsmi.LastBuildPath";
-
         // %&b — Ctrl+Alt+B. (% = Ctrl, & = Alt, # = Shift.) It was Ctrl+Shift+B, which Unity
         // itself uses for Build Settings on some layouts, and which several IDEs take.
         /// <summary>
@@ -330,16 +409,12 @@ namespace ArsmiGames.EditorTools
                 return;
             }
 
-            var previous = EditorPrefs.GetString(LastPathKey, "");
-            var suggestedName = string.IsNullOrEmpty(previous)
-                ? SanitizeName(PlayerSettings.productName)
-                : Path.GetFileName(previous);
-            var startIn = string.IsNullOrEmpty(previous) ? "" : Path.GetDirectoryName(previous);
+            var previous = ArsmiProjectBuildPreferences.BuildPath();
+            var suggestedName = Path.GetFileName(previous);
+            var startIn = Path.GetDirectoryName(previous);
 
             var output = EditorUtility.SaveFolderPanel("Build WebGL to…", startIn ?? "", suggestedName);
             if (string.IsNullOrEmpty(output)) return;
-
-            EditorPrefs.SetString(LastPathKey, output);
 
             var options = new BuildPlayerOptions
             {
@@ -357,6 +432,7 @@ namespace ArsmiGames.EditorTools
 
             if (summary.result == BuildResult.Succeeded)
             {
+                ArsmiProjectBuildPreferences.SaveBuildPath(output);
                 var megabytes = summary.totalSize / (1024f * 1024f);
                 Debug.Log($"[Arsmi] Build succeeded — {megabytes:0.0} MB in {summary.totalTime.TotalSeconds:0} s.");
                 EditorUtility.RevealInFinder(Path.Combine(output, "index.html"));
@@ -370,16 +446,19 @@ namespace ArsmiGames.EditorTools
         /// <summary>
         /// For CI: Unity.exe -quit -batchmode -executeMethod ArsmiGames.EditorTools.ArsmiBuild.BuildFromCommandLine
         /// -arsmiOutput &lt;folder&gt; [-arsmiOrientation portrait|landscape|auto]
+        /// [-arsmiCompression gzip|brotli|disabled]
         /// </summary>
         public static void BuildFromCommandLine()
         {
             var args = Environment.GetCommandLineArgs();
             var output = "";
             var orientation = "";
+            var compression = "";
             for (var i = 0; i < args.Length - 1; i++)
             {
                 if (args[i] == "-arsmiOutput") output = args[i + 1];
                 if (args[i] == "-arsmiOrientation") orientation = args[i + 1];
+                if (args[i] == "-arsmiCompression") compression = args[i + 1];
             }
             if (string.IsNullOrEmpty(output)) output = Path.Combine("Builds", "WebGL");
 
@@ -395,7 +474,19 @@ namespace ArsmiGames.EditorTools
                     EditorApplication.Exit(1);
                     return;
                 }
-                EditorPrefs.SetString(ArsmiWebGLBuildProcessor.OrientationKey, parsed.ToString());
+                ArsmiProjectBuildPreferences.SaveOrientation(parsed);
+            }
+
+            if (!string.IsNullOrEmpty(compression))
+            {
+                if (!Enum.TryParse(compression, true, out WebGLCompressionFormat format) ||
+                    !Enum.IsDefined(typeof(WebGLCompressionFormat), format))
+                {
+                    Debug.LogError($"[Arsmi] -arsmiCompression must be 'gzip', 'brotli' or 'disabled', not '{compression}'.");
+                    EditorApplication.Exit(1);
+                    return;
+                }
+                PlayerSettings.WebGL.compressionFormat = format;
             }
 
             var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
@@ -409,13 +500,16 @@ namespace ArsmiGames.EditorTools
             });
 
             // Batch mode ignores thrown exceptions for the exit code unless we say so.
-            if (report.summary.result != BuildResult.Succeeded) EditorApplication.Exit(1);
+            if (report.summary.result != BuildResult.Succeeded)
+            {
+                EditorApplication.Exit(1);
+                return;
+            }
+
+            ArsmiProjectBuildPreferences.SaveBuildPath(report.summary.outputPath);
+            Debug.Log($"[Arsmi] Build succeeded in {report.summary.totalTime.TotalSeconds:0.0} s " +
+                      $"({PlayerSettings.WebGL.compressionFormat}) → {report.summary.outputPath}");
         }
 
-        private static string SanitizeName(string name)
-        {
-            var clean = new string((name ?? "game").Select(c => char.IsLetterOrDigit(c) ? char.ToLowerInvariant(c) : '-').ToArray());
-            return clean.Trim('-');
-        }
     }
 }

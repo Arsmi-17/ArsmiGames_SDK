@@ -83,6 +83,32 @@ npm run pocket:init "--" --project=path/to/MyController --unity
 - Screen ids match `^[a-z0-9][a-z0-9_-]*$`. They are yours; no name is reserved and nothing in the
   protocol understands any of them.
 
+### Motion mode
+
+The phone itself can be the controller: a knife, a torch, a bat. Add `motion` to the manifest.
+
+```json
+"motion": true
+"motion": { "screen": "playing", "range": 36 }
+```
+
+- `screen` takes a string or an array, like a control. Omit it and motion is offered on every screen.
+- `range` is how many degrees of turning cross the whole screen, from 20 to 120. The default is 52.
+  Fewer degrees means smaller hand movements.
+- A game played only by motion needs no `controls`.
+
+The generated controller gets a large **Centre** button on those screens. The player points at the
+screen and taps it, and that direction becomes the middle. Nothing is sent before that.
+
+The controller does not read the sensors. It asks the page around it, which does:
+
+| message | direction | meaning |
+| --- | --- | --- |
+| `gamehub:pocket:motion` `{ action, range }` | controller to page | `"centre"`, `"start"` or `"stop"` |
+| `gamehub:pocket:motion_state` `{ state }` | page to controller | `ready`, `centred`, `tilted`, `denied`, `insecure`, `unsupported`, `off` |
+
+So an improvement to how motion feels reaches every published game without a new controller upload.
+
 ### Declared screens, dynamic payload
 
 Every screen ships **in your markup**, as a `[data-screen]` section:
@@ -127,6 +153,10 @@ supports, and the publish gate then refuses it.
 **Pass the seat count explicitly.** The realtime server only ever *widens* a session's seat count, so
 one defaulted call leaves the room bigger than the game for the rest of the session.
 
+Every phone in a seat opens your controller by itself when your game is on the screen. A phone beyond
+`maxPlayers` keeps the horn and emojis until a seat is free, and until your game sends `ready` only
+the first phone gets a controller.
+
 ### Reading a press
 
 The control is **nested**:
@@ -156,6 +186,34 @@ void HandlePocketInput(string json)
 Act on **presses only**. Every control is a discrete command, so acting on both edges runs each one
 twice. The controller still sends releases — the gate requires press/release symmetry — they are
 simply not commands.
+
+### Reading motion
+
+```js
+// Web. Decide what a swing hits here; draw with trackMotion.
+hub.pocket.onMotion(({ playerSlot, x, y, speed }) => { if (speed > 70) slice(playerSlot, x, y); });
+const track = hub.pocket.trackMotion();          // once, at start-up
+function frame() { const p = track.get(1); if (p) drawBlade(p.x, p.y); requestAnimationFrame(frame); }
+hub.pocket.vibrateSeat(1, 30);                   // or vibrate(30) for every phone
+```
+
+```csharp
+// Unity. Keep the latest reading and use it in Update.
+hub.OnPocketMotion += m => latest[m.playerSlot] = m;
+hub.PocketSeatVibrate(1, 30);
+```
+
+- `x` runs from -1 (left edge) to 1 (right edge). `y` runs from -1 (bottom) to 1 (top) on a 16:9
+  screen, and goes beyond when the phone is raised.
+- `speed` is degrees per second. Slow pointing stays under about 70; a real swing is far above it.
+- `at` is milliseconds on that phone's own clock. Never compare two phones' `at`.
+
+Up and down come from gravity and are steady. Left and right come from a gyroscope, which slips in
+fast swings, so the middle follows the player. That suits swinging. It is **not** precise enough for
+aiming at something small, as in a shooting game.
+
+When phone and computer share a network, motion travels directly between them. Otherwise it goes
+through the realtime server at about 30 messages a second. The game cannot tell the difference.
 
 ### Moving a phone between screens
 
@@ -195,9 +253,42 @@ a second source of truth for the same fact.
 When a player leaves, seats are **renumbered** — seat 3 becomes seat 2 — and their screens are
 carried across with them. Nothing is required from you, but do not cache seat numbers across a leave.
 
+### Rounds: joining between, not during
+
+A room holds up to 12 phones. While your start page shows, a phone that joins gets a seat at once
+and `onPlayerJoined` fires. Once play is on, tell the platform, and late phones wait instead of
+dropping into the middle of a round:
+
+```js
+hub.pocket.roundStarted();   // the Play button was pressed
+hub.pocket.roundEnded();     // results or start page again
+```
+
+Between the two calls, a phone that joins is told "you're in from the next round", keeps the horn and
+emotes, and its `onPlayerJoined` is held and delivered when you call `roundEnded()`. A game that never
+calls either lets phones join at any time.
+
+#### The round-over card (2.5.0)
+
+Pass the results to `roundEnded()` and the big screen shows a round-over card: the ranking in seat
+colours, **Play again** and **Pick another game**. Play again reaches your game as `onNextRound`.
+
+```js
+hub.pocket.roundEnded({
+  results: [{ slot: 1, score: 521, text: "8:41" }, { slot: 2, score: 595, text: "9:55" }],
+  lowerIsBetter: true,   // a race: the lowest score wins. Leave it out and the highest wins.
+  label: "Board 2 of 3", // optional, shown after ROUND OVER
+});
+hub.pocket.onNextRound(() => startNextBoard());
+```
+
+`text` is what the card prints for that player (up to 24 characters); without it the score is shown.
+With no scores at all the card keeps your order. Call `roundEnded()` with no results and no card
+appears, so a game that draws its own results screen keeps it.
+
 ### Seat colours
 
-Seats 1–8 have fixed colours, defined once in `packages/sdk/pocket/manifest.ts` (`SLOT_COLORS`). The
+Seats 1–12 have fixed colours, defined once in `packages/sdk/pocket/manifest.ts` (`SLOT_COLORS`). The
 generated controller paints itself in its seat's colour. Use the same colour for that player on your
 screen — the border of their name, their piece, their score row. That agreement is how a player finds
 themselves on a shared screen, so the two lists drifting apart is a real bug even though nothing
@@ -217,6 +308,13 @@ code, and your controller loads.
 
 Edit any controller file and the phone reloads it — the socket and the seat survive, and the screen
 your game last set is re-applied, so you are not thrown back to the default on every save.
+
+### Motion on this local tool
+
+Browsers show motion sensors only to `https` pages, and this tool serves plain `http`. When a
+controller asks for motion, the phone page therefore shows a pad: drag across it and your game
+receives the same messages a moving phone sends. It proves the wiring, not the feel. Try the feel on
+the published game.
 
 ### Three tiers
 
@@ -277,6 +375,7 @@ until the run proves the controller works. What it enforces:
 - **Tier-3 presses exist at all.** Nothing else is evidence.
 - **Every declared control was pressed**, and press/release counts match **per seat**. (Globally was
   not enough: seat 1 sending two downs and seat 2 two ups used to pass because 2 = 2.)
+- **Motion reached the game and the game took it**, if the manifest declares `motion`.
 - **The game acked each control** — for web games. For Unity this is waived and *said out loud*,
   because `GameHubBridge.jslib` subscribes on every game's behalf, so every Unity build acks true
   whatever its C# does. Unity's evidence is the wiring bit that only C# can report.
@@ -315,6 +414,9 @@ immutability for a mutable path is a lie that outlives the mistake by a year.
 | Presses work, screens never change | The realtime server predates the screen channel. Check `dev`'s `realtime` line. |
 | Screens change in a build but not in the Editor | Unity package older than 4.3.0, or `PocketEditorLink.cs` is missing. |
 | The phone changes screen once, then stops | Your game pushes the same screen repeatedly and something upstream deduplicates. Push only on change. |
+| No motion at all, "Motion needs a secure page" | The page is not `https`. |
+| Motion works, but vibration never does | The realtime server predates `pocket_signal`, or the phone is an iPhone, which has no vibration. |
+| Motion feels steppy, not smooth | The game draws from `onMotion`. Draw from `trackMotion()`. |
 | A button stays held down in the game | The controller does not release on `pointercancel`/`pointerleave`. Use pointer capture — the generated pad already does. |
 | `check` says "No evidence from the production path" | The run was tier 1 or tier 2. Serve a real build. |
 | A control the game handles is reported as never pressed | The manifest and the markup disagree. Every `data-control` must exist in `controls`, and vice versa. |
@@ -328,13 +430,14 @@ immutability for a mutable path is a lie that outlives the mistake by a year.
 | --- | --- |
 | Protocol definition (single source) | `packages/sdk/protocol/manifest.mjs` |
 | Manifest parsing, seat colours | `packages/sdk/pocket/manifest.ts` |
+| Motion: sensor, smoothing, direct connection | `packages/sdk/pocket/phoneMotion.mjs` |
 | Publish-gate rules | `packages/sdk/pocket/coverage.ts` |
 | Host socket state machine | `packages/sdk/pocket/hostSession.ts` |
 | Local harness (`pocket:init` / `dev` / `check`) | `packages/sdk/test-node/` |
 | Unity bridge (authored here) | `SDK/Unity/.../Runtime/GameHubBridge.cs` |
 | Unity sample, runnable | `SDK/Unity/.../Samples~/PocketConsoleDemo/` |
 | Realtime server (a mirror — see its README) | `apps/realtime-server/` |
-| The phone app players actually use | `apps/mobile-console/` |
+| The phone app players actually use | `apps/pocketconsole/` |
 
 The protocol is defined once and generated everywhere. Edit `packages/sdk/`, then run:
 

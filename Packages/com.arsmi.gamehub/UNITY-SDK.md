@@ -1,9 +1,9 @@
 # Arsmi Games — Unity SDK
 
-Everything a Unity WebGL game needs to talk to the platform. Verified against
-`packages/sdk/unity/GameHubBridge.cs` on 2026-07-22.
+Everything a Unity WebGL game needs to talk to the platform. The source of truth is
+`packages/sdk/unity/GameHubBridge.cs` and `packages/sdk/protocol/manifest.mjs`.
 
-- Package: `com.arsmi.gamehub` 4.0.0 · Unity 2021.3+ · wire protocol 2
+- Package: `com.arsmi.gamehub` 4.6.0 · Unity 2021.3+ · wire protocol 2
 - Install: `https://github.com/Arsmi-17/ArsmiGames_SDK.git?path=/Packages/com.arsmi.gamehub`
 
 Dropping `?path=` is what produces "Repository not found". It is a UPM git URL, not a
@@ -25,6 +25,16 @@ if (hub == null) { /* Editor, or opened outside the platform. Run standalone. */
 `GameHubBridge.jslib` only wires itself up if `window.GameHubSDK` already exists. Without it
 every call from C# is a silent no-op — nothing errors, nothing arrives, and there is no clue
 why. The package's WebGL template includes it; if you use your own template, copy it in.
+
+Host the complete WebGL output on a public HTTPS site and submit the URL of its `index.html`
+page in the developer portal. The game uploader does not accept a Unity build folder or ZIP.
+
+For repeat builds, choose the same output folder. The Arsmi build dialog now suggests this
+project's last WebGL build folder, including one used by Unity's Build button, and remembers
+the folder and orientation per project. Unity's incremental data stays in that project's
+`Library/Bee` and `Library/PlayerDataCache`; the SDK does not clear it between builds.
+Choose Gzip compression in the build window for faster release-build iteration; Brotli produces
+smaller downloads but takes longer to compress. Batch builds accept `-arsmiCompression gzip`.
 
 ## Two rules that are not optional
 
@@ -54,7 +64,7 @@ brings the music back — check the flag.
 ## Saving progress
 
 The full contract, including why each rule exists, is in
-[platform_saving_data_instruction.md](../../../platform_saving_data_instruction.md). The short
+[SAVE-CONTRACT.md](SAVE-CONTRACT.md). The short
 version:
 
 | Rule | What it means in C# |
@@ -200,6 +210,41 @@ is portrait on an upright phone and landscape on a turned one. Only choose it if
 genuinely lays out both ways; a landscape-only game built as Auto gets squeezed rather than
 letterboxed.
 
+## When the player looks away (4.7.0)
+
+Keep **Run In Background** on for testing. The bridge stops it from costing a player their game:
+
+```csharp
+void StartRound()  { GameHubBridge.Instance.SetPlaying(true); }
+void ShowResults() { GameHubBridge.Instance.SetPlaying(false); }
+
+void OnEnable()  { GameHubBridge.Instance.OnPauseRequested += Pause; }
+void OnDisable() { GameHubBridge.Instance.OnPauseRequested -= Pause; }
+
+void Pause(string reason)   // "hidden": tab switched or browser minimised. "blur": clicked outside.
+{
+    Time.timeScale = 0;
+    pauseMenu.SetActive(true);   // resume from its button, not on your own
+}
+```
+
+**Required to publish.** Studio's Pause check passes once `OnPauseRequested` has a subscriber
+and the game has called `SetPlaying(true)`, so start a round in the preview.
+
+`OnPauseRequested` fires only between `SetPlaying(true)` and `SetPlaying(false)`, so a title or
+results screen is left alone, and once per time away. Nothing resumes on its own: keep the pause
+menu up until the player presses its button.
+
+Phones as controllers? They keep working while the page is out of focus, so call
+`SetPlaying(true, pauseOnBlur: false)`. A hidden tab still pauses.
+
+**A hidden tab is muted for you, on every screen, with no C#.** The SDK suspends the page's
+audio, which is all of Unity's sound, and starts it again when the tab is back. `IsMuted` and
+`OnMuteChanged` are not touched, because the player did not choose it.
+
+`IsPageVisible`, `IsPageFocused` and `OnPageFocusChanged(visible, focused)` are there if you
+want more. In the Editor none of this fires; `SetPlaying` only logs.
+
 ## Identity
 
 ```csharp
@@ -270,10 +315,10 @@ Neither `Type` nor the flags change during a session. For rotation and resize, u
 `OnFullscreenChanged` and Unity's own screen metrics.
 
 `DeclareDeviceSupport("desktop")` says which devices your game is built for. It only ever
-restricts your own game. The platform reads it during upload preview and pre-fills the
-**Supported devices** field; players on other devices see a note above the play button and
-**are not blocked**. Declaring nothing means every device, is completely normal, and has no
-effect on whether your game can be published.
+restricts your own game. The game reports this at runtime; the upload form no longer has a
+separate Supported devices field. Players on other devices see a note above the play button
+and **are not blocked**. Declaring nothing means every device, is completely normal, and has
+no effect on whether your game can be published.
 
 ## Flux Coins
 
@@ -328,7 +373,8 @@ could act on it. They are real events now.
 > sample**. Start there; this section is the C# surface only.
 
 ```csharp
-event Action<string> OnPocketInput, OnPocketPlayerJoined, OnPocketPlayerReconnected, OnPocketPlayerLeft;
+event Action<string> OnPocketInput, OnPocketPlayerJoined, OnPocketPlayerReconnected, OnPocketPlayerDisconnected, OnPocketPlayerLeft;
+event Action<PocketMotion> OnPocketMotion;   // 4.6.0: playerSlot, x, y, speed, at
 event Action<string> OnChallengeStart, OnChallengeLeaderboard, OnChallengeEnd;
 event Action<string> OnLeaderboardSharing;
 event Action<string> OnContext;
@@ -337,6 +383,8 @@ void PocketReady(int maxPlayers, string layout = "dpad-buttons", string schemaJs
 void PocketSchema(string json);
 void PocketState(string screen, string dataJson = "{}");             // every seat
 void PocketSeatState(int slot, string screen, string dataJson = "{}"); // one seat
+void PocketVibrate(int ms);                                          // every phone (4.6.0)
+void PocketSeatVibrate(int slot, int ms);                            // one phone
 void ChallengeReady(int maxPlayers, string mode = "ranked", bool ranked = true);
 void ChallengeState(string json);
 void ChallengeResult(string json);
@@ -348,7 +396,7 @@ your game already uses.
 
 The `.jslib` subscribes to `gamehub:pocket:input` on every game's behalf, whether or not the
 C# does anything with it, so the platform cannot tell "supports Pocket Console" from "ignores
-it" by watching JavaScript. Only `OnPocketInput` proves it: a game must subscribe to it, and the
+it" by watching JavaScript. Only `OnPocketInput` or `OnPocketMotion` proves it: a game must subscribe to one, and the
 publish gate will not accept a game's Pocket Console support until it does — see below.
 
 ### Reading a press
@@ -462,14 +510,17 @@ back, not a second spin and not a second charge.
 
 1. `OnMuteChanged` subscribed and actually silencing audio.
 2. `OnFullscreenChanged` subscribed.
-3. If you save: boot gated on `DataReady`, writes after it, complete snapshots.
-4. `gamehub-sdk.js` present in the WebGL template.
-5. Console clean — no "called before the player's save arrived" warnings.
-6. If you support phones as controllers: `OnPocketInput` subscribed. Nothing else proves it —
+3. `SetPlaying(true/false)` around real play and `OnPauseRequested` subscribed, with a round
+   started in the Studio preview. Required since 4.7.0.
+4. If you save: boot gated on `DataReady`, writes after it, complete snapshots.
+5. `gamehub-sdk.js` present in the WebGL template.
+6. Console clean — no "called before the player's save arrived" warnings.
+7. If you support phones as controllers: `OnPocketInput` subscribed. Nothing else proves it —
    the `.jslib` acks `handled:true` for every Unity build regardless.
 
 The platform reports what you wired up one frame into the first scene, as a JSON object with
 one boolean per requirement: `mute`, `fullscreen`, `data`, `user`, `wallet`, `ads`, `commercialBreak`,
-`leaderboard`, and, since package 4.1.0, `pocket` — true only when `OnPocketInput` has a
-subscriber. If you subscribe later than that, call `ReportWiring()` yourself afterwards or you
+`leaderboard`, since package 4.1.0 `pocket` — true only when `OnPocketInput` has a
+subscriber — and since 4.7.0 `pause`, true once `OnPauseRequested` has a subscriber and
+`SetPlaying(true)` has been called (that call reports again by itself). If you subscribe later than that, call `ReportWiring()` yourself afterwards or you
 will be assessed as not handling what you actually handle.

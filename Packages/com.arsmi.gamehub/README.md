@@ -72,6 +72,18 @@ the platform, or in the **SDK Assessment** page in admin.
 on: the scenes going into it, the settings the platform requires, and **Landscape, Portrait or Auto**.
 Press *Build WebGL…*, pick a folder, upload it. There is nothing to edit afterwards.
 
+The folder picker starts at this project's last WebGL build folder, including a build made with
+Unity's own Build button. Reuse that folder for repeat builds so Unity can keep using its
+incremental build data. The chosen folder and orientation are remembered separately for each
+project. On a new project with no previous build, the suggested folder is `Builds/WebGL` inside
+that project. After a successful Arsmi build, Unity's own Build button remembers the same folder.
+Unity keeps build data under each project's `Library/Bee` and `Library/PlayerDataCache`; the SDK
+does not create a shared project cache or delete those folders.
+
+For quick iteration, set **Compression** to **Gzip** in the Arsmi build window. Brotli produces
+smaller downloads but spends longer compressing each release build. Command-line builds can use
+`-arsmiCompression gzip` (or `brotli` / `disabled`) to make the same per-project choice.
+
 The scene list is there because **which scene loads first cannot be fixed after the build**. It
 succeeds, uploads, and starts on the wrong screen with nothing anywhere saying why. The window
 marks that scene *loads first* and gives you one button to change it — note that this is not

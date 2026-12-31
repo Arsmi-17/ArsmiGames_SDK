@@ -32,7 +32,7 @@
    * version from here is compared against the platform's own at handshake. Bump it whenever
    * the wire protocol changes.
    */
-  var SDK_VERSION = "2.2.0";
+  var SDK_VERSION = "2.6.0";
 
   /**
    * The wire protocol this SDK speaks, and the only number that answers whether a game and
@@ -226,6 +226,77 @@
     };
   }
 
+  /** See pocket.trackMotion. */
+  function createMotionTrack(sdk, options) {
+    var now = (options && options.now) || function () {
+      return typeof performance !== "undefined" ? performance.now() : Date.now();
+    };
+    var seats = {};
+
+    sdk.on("gamehub:pocket:motion", function (m) {
+      var seat = seats[m.playerSlot] || (seats[m.playerSlot] = { list: [], offset: null, gap: 16 });
+      var last = seat.list[seat.list.length - 1];
+      if (last && m.at <= last.at) seat.list.length = 0; // the phone reloaded: a new clock
+      else if (last && m.at - last.at < 100) seat.gap += (m.at - last.at - seat.gap) * 0.1;
+      // The phone's clock against ours. The quickest delivery is the truest, so jump to a quicker
+      // one, but only creep towards slower ones.
+      var offset = now() - m.at;
+      if (!seat.list.length || seat.offset === null || offset < seat.offset || offset - seat.offset > 1000) seat.offset = offset;
+      else seat.offset += (offset - seat.offset) * 0.002;
+      seat.list.push(m);
+      if (seat.list.length > 12) seat.list.shift();
+    });
+    // Seats renumber when somebody leaves, so nothing remembered about any of them still holds.
+    sdk.on("gamehub:pocket:player_left", function () { seats = {}; });
+
+    return {
+      get: function (slot) {
+        var seat = seats[slot];
+        if (!seat || !seat.list.length) return null;
+        var list = seat.list;
+        var at = now() - seat.offset - Math.min(70, seat.gap * 1.5);
+        var i = list.length - 1;
+        while (i > 0 && list[i - 1].at > at) i--;
+        var b = list[i], a = list[i - 1] || b;
+        var k = b.at > a.at ? Math.min(1, Math.max(0, (at - a.at) / (b.at - a.at))) : 1;
+        return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, speed: a.speed + (b.speed - a.speed) * k };
+      },
+    };
+  }
+
+  /**
+   * Every audio context the page creates, so a hidden tab can be silenced.
+   *
+   * A Unity build plays all its sound through one, and so do most web engines. Neither hands
+   * it to anybody, so the constructor is wrapped as this file loads: the WebGL template loads
+   * the SDK in <head>, before Unity's loader makes its context. The wrapper returns the real
+   * object, so instanceof and everything else behave exactly as before.
+   */
+  var AUDIO_CONTEXTS = [];
+
+  function trackAudioContexts() {
+    if (typeof window === "undefined") return;
+    ["AudioContext", "webkitAudioContext"].forEach(function (name) {
+      var Original = window[name];
+      if (typeof Original !== "function" || Original.__gamehubTracked) return;
+      var Tracked = function () {
+        var args = Array.prototype.slice.call(arguments);
+        var ctx = typeof Reflect !== "undefined" && Reflect.construct
+          ? Reflect.construct(Original, args)
+          : new (Function.prototype.bind.apply(Original, [null].concat(args)))();
+        for (var i = AUDIO_CONTEXTS.length - 1; i >= 0; i--) {
+          if (AUDIO_CONTEXTS[i].state === "closed") AUDIO_CONTEXTS.splice(i, 1);
+        }
+        AUDIO_CONTEXTS.push(ctx);
+        return ctx;
+      };
+      Tracked.prototype = Original.prototype;
+      Tracked.__gamehubTracked = true;
+      try { window[name] = Tracked; } catch (_) { /* a locked-down page; the other two ways still work */ }
+    });
+  }
+  trackAudioContexts();
+
   function GameHubSDK(options) {
     options = options || {};
     this.sessionId = null;
@@ -298,6 +369,7 @@
       commercialBreak: false,
       leaderboard: false,
       pocket: false,      // subscribed to gamehub:pocket:input (a phone as controller)
+      pause: false,       // subscribed to onPause AND has said when play runs (setPlaying)
     };
     // Unity reports its own wiring from C# — the .jslib subscribes to everything on the
     // game's behalf, so inferring from JS handlers there would mark every Unity game as
@@ -334,8 +406,40 @@
       ready: function (payload) { self.emit("gamehub:pocket:ready", payload || {}); },
       setControllerSchema: function (payload) { self.emit("gamehub:pocket:schema", payload || {}); },
       onInput: function (handler) { return self.on("gamehub:pocket:input", handler); },
+
+      /**
+       * Motion mode: where a phone is pointing. Payload: { playerSlot, x, y, speed, at }.
+       *
+       * x is -1 (left edge) to 1 (right edge); y is -1 (bottom) to 1 (top) and may go beyond;
+       * speed is degrees per second. Arrives up to 60 times a second for each phone. Use this to
+       * decide what a swing hits, and trackMotion() to draw.
+       */
+      onMotion: function (handler) { return self.on("gamehub:pocket:motion", handler); },
+
+      /**
+       * For drawing. Call once while starting up, then `get(slot)` every frame: it glides between
+       * readings, a few hundredths of a second behind, so a blade does not step when messages and
+       * frames fall out of time. Returns { x, y, speed }, or null before that phone has moved.
+       */
+      trackMotion: function (options) { return createMotionTrack(self, options); },
+
+      /** Buzz every phone, for at most 1000 ms. iPhones do not support this and ignore it. */
+      vibrate: function (ms) { self._vibrate(null, ms); },
+
+      /** Buzz one phone. */
+      vibrateSeat: function (slot, ms) {
+        var seat = Math.trunc(Number(slot));
+        if (!isFinite(seat) || seat < 1) {
+          self.log("warn", "pocket.vibrateSeat ignored: slot must be a whole number of 1 or more", { slot: slot });
+          return;
+        }
+        self._vibrate(seat, ms);
+      },
+
       onPlayerJoined: function (handler) { return self.on("gamehub:pocket:player_joined", handler); },
       onPlayerReconnected: function (handler) { return self.on("gamehub:pocket:player_reconnected", handler); },
+      // The phone dropped but its seat is held: keep the player, show them as away.
+      onPlayerDisconnected: function (handler) { return self.on("gamehub:pocket:player_disconnected", handler); },
       onPlayerLeft: function (handler) { return self.on("gamehub:pocket:player_left", handler); },
 
       /**
@@ -370,6 +474,40 @@
         }
         self.emit("gamehub:pocket:state", { slot: seat, screen: String(screen == null ? "" : screen), data: data || {} });
       },
+
+      /**
+       * A round began: the start page is behind you and play is on. Phones that join now wait
+       * for the next round instead of dropping into the middle of this one, and the platform
+       * holds their onPlayerJoined until you call roundEnded().
+       *
+       * Optional. A game that never calls it lets phones join at any time, as before. Not wired
+       * via _wire() for the same reason as setState: saying a round started is not reading input.
+       */
+      roundStarted: function () {
+        self.emit("gamehub:pocket:round", { playing: true });
+      },
+
+      /**
+       * The round is over (results, start page, menu): phones may join again.
+       *
+       * Optionally pass the results and the big screen shows a round-over card:
+       *   { results: [{ slot, score?, text? }], lowerIsBetter?, label? }
+       * Highest score ranks first unless lowerIsBetter (a race); `text` is what to print
+       * ("8:41"), `label` a short line such as "Board 2 of 3". Its Play again button reaches
+       * the game as onNextRound.
+       */
+      roundEnded: function (summary) {
+        var payload = { playing: false };
+        if (summary && typeof summary === "object") {
+          if (Array.isArray(summary.results)) payload.results = summary.results.slice(0, 12);
+          if (summary.lowerIsBetter === true) payload.lowerIsBetter = true;
+          if (typeof summary.label === "string") payload.label = summary.label;
+        }
+        self.emit("gamehub:pocket:round", payload);
+      },
+
+      /** The round-over card's Play again: start the next round. */
+      onNextRound: function (handler) { return self.on("gamehub:pocket:next_round", handler); },
     };
     this.leaderboard = {
       // Declaring a board or posting a score IS using the leaderboard, so both mark it wired.
@@ -380,6 +518,16 @@
       define: function (payload) { self._wire("leaderboard"); self.emit("gamehub:leaderboard:define", payload || {}); },
       submitScore: function (payload) { self._wire("leaderboard"); self.emit("gamehub:leaderboard:score", payload || {}); },
       onSharing: function (handler) { return self.on("gamehub:leaderboard:sharing", handler); },
+    };
+
+    /**
+     * Friends room: a game that runs its own rooms tells the page the code, and the page shows it
+     * next to the player's online friends so they can invite them. room.set({ code: "K7Q2", joinUrl })
+     * whenever a room opens or its code changes; room.clear() when it closes.
+     */
+    this.room = {
+      set: function (payload) { self.emit("gamehub:room:set", payload || {}); },
+      clear: function () { self.emit("gamehub:room:clear", {}); },
     };
 
     // ---- Device ----------------------------------------------------------
@@ -627,6 +775,12 @@
     this._muted = false;
     this._onInternal("gamehub:audio:set", function (payload) {
       var next = !!(payload && payload.muted);
+      // While the tab is hidden the game is silent whatever the button says. Remember the
+      // player's choice and apply it when the tab comes back.
+      if (self._attn && self._attn.bgMuted) {
+        self._attn.playerMuted = next;
+        return;
+      }
       if (next === self._muted) return;
       self._muted = next;
       self._dispatch("gamehub:audio:muted", { muted: next, source: "platform" });
@@ -802,7 +956,295 @@
     if (typeof window !== "undefined") {
       window.addEventListener("pagehide", function () { self._flush(false); });
     }
+
+    this._watchAttention();
   }
+
+  // ---- When the player looks away ------------------------------------------
+  //
+  // A Unity build with Run In Background keeps playing when the player switches tab, minimises
+  // the browser or clicks the page around the game. That is what a developer wants while
+  // testing, and what a player hates: they come back to a game over they never got to play.
+  //
+  // Only the game knows whether anything is at stake. A title screen or a results screen is
+  // just a picture, and pausing it would be noise. So the game says when real play is running
+  // with setPlaying(true), and the SDK tells it to pause only then:
+  //
+  //   hidden  the tab was switched or the browser minimised. Audio is muted too, on every
+  //           screen, and comes back when the tab does.
+  //   blur    the player clicked outside the game. Nothing is muted: the game is still in
+  //           sight, the player just cannot reach it.
+  //
+  // The game shows its own pause screen and waits for the player to resume it. The SDK never
+  // resumes anything itself, because "the tab is back" is not "the player is ready".
+
+  /**
+   * How long focus has to stay away before it counts as a click outside.
+   *
+   * The player page hands focus straight back after its own fullscreen button, within 50ms,
+   * and focus moving into a frame inside the game blurs this window for an instant too.
+   * Neither is the player leaving, and a pause screen for either would be its own annoyance.
+   */
+  var BLUR_GRACE_MS = 400;
+
+  GameHubSDK.prototype._watchAttention = function () {
+    var self = this;
+    var hasDoc = typeof document !== "undefined";
+    var visible = !hasDoc || document.visibilityState !== "hidden";
+    var focused = this._hasFocus();
+    this._attn = {
+      visible: visible,
+      focused: focused,
+      everFocused: focused,
+      playing: false,
+      pauseOnBlur: true,
+      latched: false,      // a pause was already sent for this time away
+      listening: false,    // the game subscribed to onPause
+      everPlayed: false,   // the game called setPlaying(true) at least once
+      blurTimer: null,
+      backgroundMute: true,
+      bgMuted: false,      // the SDK muted the game because the tab is hidden
+      playerMuted: false,  // what the player had chosen, kept while bgMuted hides it
+      suspended: [],       // audio contexts this SDK suspended, and only those
+      silenced: [],        // <audio>/<video> elements this SDK muted, and only those
+      quiet: false,        // inside the SDK's own mute dispatch
+    };
+
+    if (hasDoc && document.addEventListener) {
+      document.addEventListener("visibilitychange", function () {
+        if (self.destroyed) return;
+        if (document.visibilityState === "hidden") self._goneAway("hidden");
+        else self._cameBack("visible");
+      });
+    }
+    if (typeof window !== "undefined" && window.addEventListener) {
+      window.addEventListener("blur", function () {
+        if (self.destroyed) return;
+        var attn = self._attn;
+        if (attn.blurTimer) clearTimeout(attn.blurTimer);
+        attn.blurTimer = setTimeout(function () {
+          attn.blurTimer = null;
+          // Asked again rather than trusted: focus may have come back, or only moved into a
+          // frame inside this page, which hasFocus() still counts as ours.
+          if (self.destroyed || self._hasFocus()) return;
+          self._goneAway("blur");
+        }, BLUR_GRACE_MS);
+      });
+      window.addEventListener("focus", function () {
+        if (self.destroyed) return;
+        if (self._attn.blurTimer) {
+          clearTimeout(self._attn.blurTimer);
+          self._attn.blurTimer = null;
+        }
+        self._cameBack("focus");
+      });
+    }
+  };
+
+  GameHubSDK.prototype._hasFocus = function () {
+    try {
+      if (typeof document !== "undefined" && typeof document.hasFocus === "function") return document.hasFocus();
+    } catch (_) { /* a detached document */ }
+    return true;
+  };
+
+  GameHubSDK.prototype._goneAway = function (reason) {
+    var attn = this._attn;
+    var changed = false;
+    if (reason === "hidden") {
+      if (attn.visible) { attn.visible = false; changed = true; }
+      this._muteForBackground();
+    } else if (attn.focused) {
+      attn.focused = false;
+      changed = true;
+    }
+    if (changed) this._dispatch("gamehub:focus:changed", this.getFocus());
+    this._maybePause(reason);
+  };
+
+  GameHubSDK.prototype._cameBack = function (how) {
+    var attn = this._attn;
+    var changed = false;
+    if (how === "visible") {
+      if (!attn.visible) { attn.visible = true; changed = true; }
+      this._unmuteFromBackground();
+      // Coming back to the tab does not focus the game. The pause screen is still up, and
+      // the click on its resume button is what gives the game focus again.
+      attn.focused = this._hasFocus();
+    } else {
+      if (!attn.focused) changed = true;
+      attn.focused = true;
+      attn.everFocused = true;
+    }
+    // Whatever the player does next counts as leaving again, and pauses again.
+    attn.latched = false;
+    if (changed) this._dispatch("gamehub:focus:changed", this.getFocus());
+  };
+
+  GameHubSDK.prototype._maybePause = function (reason) {
+    var attn = this._attn;
+    if (!attn.playing || attn.latched) return;
+    if (reason === "blur" && !attn.pauseOnBlur) return;
+    // Hiding the tab often blurs the window as well. One pause screen, not two.
+    attn.latched = true;
+    this._dispatch("gamehub:focus:pause", { reason: reason });
+  };
+
+  /**
+   * Tell the SDK whether real play is running: a round, a level, anything the player loses by
+   * not touching it. Leave it off on menus, results and other screens that only show things.
+   *
+   * options.pauseOnBlur (default true): pause when the player clicks outside the game. Turn it
+   * off when phones are the controllers, since those still work with the page out of focus.
+   * A hidden tab pauses either way.
+   */
+  GameHubSDK.prototype.setPlaying = function (playing, options) {
+    var attn = this._attn;
+    attn.playing = !!playing;
+    if (attn.playing && !attn.everPlayed) {
+      attn.everPlayed = true;
+      this._wirePause();
+    }
+    if (isObject(options) && typeof options.pauseOnBlur === "boolean") attn.pauseOnBlur = options.pauseOnBlur;
+    attn.latched = false;
+    if (!attn.playing) return;
+    // Play starting while the player is already away: a countdown that ran out after they
+    // clicked outside, say. Their keys go nowhere, so this is the frustration this exists to
+    // stop. Not when the frame has never had focus at all, which is a game started by a phone.
+    var self = this;
+    setTimeout(function () {
+      if (self.destroyed || !attn.playing) return;
+      if (!attn.visible) self._maybePause("hidden");
+      else if (attn.everFocused && !self._hasFocus()) self._maybePause("blur");
+    }, 0);
+  };
+
+  GameHubSDK.prototype.isPlaying = function () {
+    return !!this._attn.playing;
+  };
+
+  /** { visible, focused, playing }: what the SDK knows about the player's attention right now. */
+  GameHubSDK.prototype.getFocus = function () {
+    var attn = this._attn;
+    return { visible: attn.visible, focused: attn.focused, playing: attn.playing };
+  };
+
+  /**
+   * Fires when the player left during play: { reason: "hidden" | "blur" }. Show your pause
+   * screen and stop the clock. Resume when the player says so, not when they come back.
+   */
+  GameHubSDK.prototype.onPause = function (handler) {
+    var unsubscribe = this.on("gamehub:focus:pause", handler);
+    if (!this._attn.listening) {
+      this._attn.listening = true;
+      this._wirePause();
+    }
+    return unsubscribe;
+  };
+
+  /**
+   * Pause is a publish requirement, and it takes both halves to count: a handler with nothing
+   * telling it when play runs never fires, and setPlaying with nobody listening pauses nothing.
+   * Reported the moment both are true, which is usually the first round of the preview, long
+   * after the report at load. Unity reports this from C# instead (see setWiring).
+   */
+  GameHubSDK.prototype._wirePause = function () {
+    if (!this._autoWiring || this._wired.pause) return;
+    if (!this._attn.listening || !this._attn.everPlayed) return;
+    this._wired.pause = true;
+    this._reportCapabilities();
+  };
+
+  /** Fires with getFocus() now, then whenever the tab is hidden or shown, or focus moves. */
+  GameHubSDK.prototype.onFocusChange = function (handler) {
+    var unsubscribe = this.on("gamehub:focus:changed", handler);
+    handler(this.getFocus());
+    return unsubscribe;
+  };
+
+  /** On by default. Turn it off only if your game silences itself when the tab is hidden. */
+  GameHubSDK.prototype.setBackgroundMute = function (enabled) {
+    this._attn.backgroundMute = enabled !== false;
+    if (!this._attn.backgroundMute) this._unmuteFromBackground();
+  };
+
+  /**
+   * Silences a hidden tab, three ways at once, because no single one reaches every game.
+   *
+   * The audio contexts the page made are suspended. That is all of a Unity build's sound, so a
+   * Unity game is quiet without any C# at all, and most web engines play through one too.
+   * Media elements in the page are muted. And the game's own onMute handler hears it, with
+   * source "background", for whatever it plays some other way.
+   *
+   * The player's own mute setting is not touched: the platform's volume button and the
+   * game's settings screen still show what the player chose.
+   */
+  GameHubSDK.prototype._muteForBackground = function () {
+    var attn = this._attn;
+    if (!attn.backgroundMute || attn.bgMuted) return;
+    attn.bgMuted = true;
+
+    attn.suspended = [];
+    for (var i = 0; i < AUDIO_CONTEXTS.length; i++) {
+      var ctx = AUDIO_CONTEXTS[i];
+      // Only ones that are playing. A context the game suspended itself stays the game's.
+      if (!ctx || ctx.state !== "running" || typeof ctx.suspend !== "function") continue;
+      attn.suspended.push(ctx);
+      try { var p = ctx.suspend(); if (p && p.catch) p.catch(function () {}); } catch (_) { /* closed meanwhile */ }
+    }
+
+    attn.silenced = [];
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      var media = document.querySelectorAll("audio, video");
+      for (var j = 0; j < media.length; j++) {
+        if (media[j].muted) continue;
+        media[j].muted = true;
+        attn.silenced.push(media[j]);
+      }
+    }
+
+    attn.playerMuted = !!this._muted;
+    if (!attn.playerMuted) {
+      this._muted = true;
+      this._quietly({ muted: true, source: "background" });
+    }
+  };
+
+  GameHubSDK.prototype._unmuteFromBackground = function () {
+    var attn = this._attn;
+    if (!attn.bgMuted) return;
+    attn.bgMuted = false;
+
+    var contexts = attn.suspended;
+    attn.suspended = [];
+    for (var i = 0; i < contexts.length; i++) {
+      if (contexts[i].state !== "suspended") continue;
+      try { var p = contexts[i].resume(); if (p && p.catch) p.catch(function () {}); } catch (_) { /* closed meanwhile */ }
+    }
+
+    var media = attn.silenced;
+    attn.silenced = [];
+    for (var j = 0; j < media.length; j++) media[j].muted = false;
+
+    if (!attn.playerMuted) {
+      this._muted = false;
+      this._quietly({ muted: false, source: "background" });
+    }
+  };
+
+  /**
+   * The SDK's own mute, told to the game. A game that mirrors every mute change back through
+   * setMuted() would otherwise report the tab being hidden as the player muting the game, and
+   * the player's volume button would stay off after they came back.
+   */
+  GameHubSDK.prototype._quietly = function (payload) {
+    this._attn.quiet = true;
+    try {
+      this._dispatch("gamehub:audio:muted", payload);
+    } finally {
+      this._attn.quiet = false;
+    }
+  };
 
   /** Resolves once the platform has handed us the player's save. */
   GameHubSDK.prototype.init = function () {
@@ -1036,6 +1478,7 @@
       this._ad.breakPending = null;
     }
     this.handlers = {};
+    if (this._attn && this._attn.blurTimer) clearTimeout(this._attn.blurTimer);
     if (this._connectionTimer) {
       clearTimeout(this._connectionTimer);
       this._connectionTimer = null;
@@ -1140,6 +1583,7 @@
     "gamehub:leaderboard:sharing": "leaderboard",
     "gamehub:audio:muted": "mute",
     "gamehub:pocket:input": "pocket",
+    "gamehub:pocket:motion": "pocket",
   };
 
   GameHubSDK.prototype._wire = function (name) {
@@ -1273,6 +1717,11 @@
     return id;
   };
 
+  GameHubSDK.prototype._vibrate = function (slot, ms) {
+    var length = Math.min(1000, Math.round(Number(ms)));
+    if (length > 0) this.emit("gamehub:pocket:vibrate", { slot: slot, ms: length });
+  };
+
   GameHubSDK.prototype.log = function (level, message, data) {
     this._send(BRIDGE_LOG, { level: level, message: message, data: data || null });
   };
@@ -1286,6 +1735,16 @@
   GameHubSDK.prototype.setMuted = function (muted) {
     this._wire("mute");
     var next = !!muted;
+    var attn = this._attn;
+    // An echo of the SDK's own background mute, from a game that mirrors every change.
+    if (attn && attn.quiet) return;
+    // The player changed it in the game while the tab is hidden: keep it for when it returns.
+    if (attn && attn.bgMuted) {
+      if (next === attn.playerMuted) return;
+      attn.playerMuted = next;
+      this.emit("gamehub:audio:changed", { muted: next });
+      return;
+    }
     // The platform echoes its own gamehub:audio:set back to us. Without this guard that echo
     // would bounce straight back out as gamehub:audio:changed and the two would ping-pong.
     if (next === this._muted) return;

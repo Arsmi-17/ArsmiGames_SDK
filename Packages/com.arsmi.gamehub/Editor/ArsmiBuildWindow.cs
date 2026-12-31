@@ -247,25 +247,26 @@ namespace ArsmiGames.EditorTools
                 "Off — the game freezes whenever the player clicks platform UI outside the canvas.",
                 () => PlayerSettings.runInBackground = true);
 
-            // Not enforced at build time, unlike the three above: a Gzip or uncompressed build is
-            // bigger but works, so this is advice rather than a requirement.
-            var brotli = PlayerSettings.WebGL.compressionFormat == WebGLCompressionFormat.Brotli;
-            Check(
-                "Compression",
-                brotli,
-                "Brotli.",
-                $"{PlayerSettings.WebGL.compressionFormat} — Brotli is typically 15-20% smaller, and the " +
-                "fallback decompressor above makes it safe to serve statically.",
-                () => PlayerSettings.WebGL.compressionFormat = WebGLCompressionFormat.Brotli,
-                warningOnly: true);
+            // Brotli can take minutes even when the native WebGL build is cached. Keep this
+            // visible as a per-project choice instead of presenting the slowest setting as a fix.
+            var compression = PlayerSettings.WebGL.compressionFormat;
+            var nextCompression = (WebGLCompressionFormat)EditorGUILayout.EnumPopup("Compression", compression);
+            if (nextCompression != compression) PlayerSettings.WebGL.compressionFormat = nextCompression;
+            EditorGUILayout.HelpBox(
+                compression == WebGLCompressionFormat.Brotli
+                    ? "Brotli makes smaller downloads but can add minutes to every release build. Choose Gzip for faster iteration."
+                    : compression == WebGLCompressionFormat.Gzip
+                        ? "Gzip builds faster than Brotli and works with the static-host fallback above. The download is larger."
+                        : "Uncompressed builds are quickest to package but produce the largest download.",
+                MessageType.Info);
         }
 
         /// <summary>One check: a green line, or a red line with the button that fixes it.</summary>
-        private static void Check(string label, bool ok, string okText, string badText, System.Action fix, bool warningOnly = false)
+        private static void Check(string label, bool ok, string okText, string badText, System.Action fix)
         {
             using (new EditorGUILayout.HorizontalScope())
             {
-                EditorGUILayout.LabelField(new GUIContent(ok ? "✔" : (warningOnly ? "!" : "✘")), GUILayout.Width(16f));
+                EditorGUILayout.LabelField(new GUIContent(ok ? "✔" : "✘"), GUILayout.Width(16f));
                 EditorGUILayout.LabelField(label, GUILayout.Width(150f));
                 EditorGUILayout.LabelField(ok ? okText : badText, EditorStyles.wordWrappedMiniLabel);
                 if (!ok && GUILayout.Button("Fix", EditorStyles.miniButton, GUILayout.Width(40f))) fix();
@@ -290,7 +291,7 @@ namespace ArsmiGames.EditorTools
             var next = GUILayout.Toolbar(index, labels);
             if (next != index && next >= 0 && next < choices.Length)
             {
-                EditorPrefs.SetString(ArsmiWebGLBuildProcessor.OrientationKey, choices[next].ToString());
+                ArsmiProjectBuildPreferences.SaveOrientation(choices[next]);
             }
 
             EditorGUILayout.LabelField(

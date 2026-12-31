@@ -5,6 +5,45 @@ All notable changes to this package are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.7.0] - 2026-12-31
+
+### Added
+
+- **Pause when the player looks away.** Call `SetPlaying(true)` when real play starts and
+  `SetPlaying(false)` on menus and results. `OnPauseRequested(reason)` then fires during play
+  when the tab is hidden (`"hidden"`) or the player clicks outside the game (`"blur"`), so a
+  build with Run In Background no longer plays on without the player. Show your pause menu and
+  resume from its button. `SetPlaying(true, pauseOnBlur: false)` for phone-controlled play.
+- **A hidden tab is muted automatically**, on every screen, with no C#: the SDK suspends the
+  page's audio and resumes it when the tab is back. The player's mute setting is untouched.
+- `IsPlaying`, `IsPageVisible`, `IsPageFocused` and `OnPageFocusChanged(visible, focused)`.
+
+### Changed
+
+- **Pause is now required to publish.** Studio checks that `OnPauseRequested` has a subscriber
+  and that the game called `SetPlaying(true)`, so start a round in the preview. The wiring
+  report gains a `pause` key, and the first `SetPlaying(true)` sends it again by itself.
+
+Needs SDK 2.6.0 in the WebGL template, which this package ships. Rebuild to pick it up.
+
+## [4.6.0] - 2026-12-25
+
+### Added
+
+- **Motion mode for Pocket Console.** A phone can be the thing itself: a knife, a torch, a bat.
+  `OnPocketMotion` gives where each phone points and how fast it is turning, and
+  `PocketVibrate(ms)` / `PocketSeatVibrate(slot, ms)` answer with a buzz. Declare `"motion": true`
+  in `pocket.controller.json`. Subscribing to `OnPocketMotion` counts as supporting Pocket Console.
+
+## [4.5.8] - 2026-11-19
+
+### Fixed
+
+- The WebGL build dialog now remembers the output folder and orientation separately for each Unity project. A build of another game no longer changes the suggested destination or shape.
+- The dialog starts from the project's last WebGL build folder, including builds made with Unity's Build button, so rebuilding to the same folder can reuse Unity's incremental build data.
+- After a successful Arsmi build, including a batch build, Unity's own Build button uses that destination too.
+- The build window exposes WebGL compression directly and explains its time and download-size tradeoff. Command-line builds accept `-arsmiCompression gzip|brotli|disabled`.
+
 ## [4.5.7] - 2026-11-14
 
 ### Added
