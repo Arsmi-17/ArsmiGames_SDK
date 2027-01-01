@@ -1304,6 +1304,56 @@ public class GameHubBridge : MonoBehaviour
     /// <summary>The player asked to share a score card.</summary>
     public event System.Action<string> OnLeaderboardSharing;
 
+    /// <summary>
+    /// How phones join this Pocket Console room, for the game to show on its own lobby (4.9.0).
+    /// </summary>
+    public sealed class PocketRoomInfo
+    {
+        /// <summary>The six-digit room code, e.g. "400282". Empty until the room is open.</summary>
+        public string Code = "";
+        /// <summary>The link a phone opens to join (the QR's target).</summary>
+        public string JoinUrl = "";
+        /// <summary>A PNG data URL of <see cref="JoinUrl"/> as a QR code, drawn by the platform. May be empty.</summary>
+        public string QrDataUrl = "";
+        /// <summary>Seats in the room.</summary>
+        public int Seats;
+
+        /// <summary>The code spaced for reading across a room: "400 282".</summary>
+        public string SpacedCode => Code.Length == 6 ? Code.Substring(0, 3) + " " + Code.Substring(3) : Code;
+
+        /// <summary>
+        /// The QR as PNG bytes, or null when the platform sent none. Make a texture with
+        /// <c>var t = new Texture2D(2, 2); t.filterMode = FilterMode.Point; t.LoadImage(bytes);</c>
+        /// (point filtering keeps it sharp when scaled up).
+        /// </summary>
+        public byte[] QrPng()
+        {
+            int comma = QrDataUrl.IndexOf(',');
+            if (comma < 0 || !QrDataUrl.StartsWith("data:image/png;base64")) return null;
+            try { return System.Convert.FromBase64String(QrDataUrl.Substring(comma + 1)); }
+            catch (System.FormatException) { return null; }
+        }
+    }
+
+    /// <summary>The last room the platform sent, or null (not a Pocket Console page, or a platform older than web SDK 2.8.0).</summary>
+    public PocketRoomInfo PocketRoom { get; private set; }
+
+    /// <summary>The room opened or changed (a new code). Read <see cref="PocketRoom"/> for one you subscribed too late to hear.</summary>
+    public event System.Action<PocketRoomInfo> OnPocketRoom;
+
+    public void OnGameHubPocketRoom(string json)
+    {
+        json = json ?? "{}";
+        PocketRoom = new PocketRoomInfo
+        {
+            Code = ReadJsonString(json, "code") ?? "",
+            JoinUrl = ReadJsonString(json, "joinUrl") ?? "",
+            QrDataUrl = ReadJsonString(json, "qr") ?? "",
+            Seats = (int)(ReadJsonNumber(json, "seats") ?? 0),
+        };
+        OnPocketRoom?.Invoke(PocketRoom);
+    }
+
     // Same story as the challenge handlers above: the input arrived and stopped at a log line,
     // so Pocket Console was listed as a Unity feature that no Unity game could actually use.
     public void OnGameHubPocketInput(string json) => OnPocketInput?.Invoke(json ?? "{}");

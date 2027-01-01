@@ -32,7 +32,7 @@
    * version from here is compared against the platform's own at handshake. Bump it whenever
    * the wire protocol changes.
    */
-  var SDK_VERSION = "2.7.0";
+  var SDK_VERSION = "2.8.0";
 
   /**
    * The wire protocol this SDK speaks, and the only number that answers whether a game and
@@ -396,6 +396,16 @@
     // game that never subscribed itself.
     this._onInternal("gamehub:screen:set", function (payload) { self._onScreenSet(payload); });
     this._onInternal(ACK, function (payload) { self._onHostAck(payload); });
+    this._pocketRoom = null;
+    this._onInternal("gamehub:pocket:room", function (payload) {
+      var room = payload || {};
+      self._pocketRoom = {
+        code: String(room.code || ""),
+        joinUrl: String(room.joinUrl || ""),
+        qr: typeof room.qr === "string" && room.qr.indexOf("data:image/") === 0 ? room.qr : "",
+        seats: Math.max(0, Math.trunc(Number(room.seats) || 0)),
+      };
+    });
     this.challenge = {
       ready: function (payload) { self.emit("gamehub:challenge:ready", payload || {}); },
       updateState: function (payload) { self.emit("gamehub:challenge:state", payload || {}); },
@@ -448,6 +458,24 @@
       // The phone dropped but its seat is held: keep the player, show them as away.
       onPlayerDisconnected: function (handler) { return self.on("gamehub:pocket:player_disconnected", handler); },
       onPlayerLeft: function (handler) { return self.on("gamehub:pocket:player_left", handler); },
+
+      /**
+       * How phones join this room, for the game to show on its own lobby (2.8.0):
+       * { code: "400282", joinUrl, qr, seats }. `qr` is a PNG data URL of joinUrl, drawn by the
+       * platform, so a game needs no QR code library. Called at once with the room the platform
+       * already sent, then again whenever it changes (a new code, a test link). A platform older
+       * than 2.8.0 never sends it: keep a "join on your phone" fallback.
+       */
+      onRoom: function (handler) {
+        var off = self.on("gamehub:pocket:room", handler);
+        if (self._pocketRoom) {
+          try { handler(self._pocketRoom); } catch (error) { self.log("warn", "pocket.onRoom handler failed", { message: String(error && error.message || error) }); }
+        }
+        return off;
+      },
+
+      /** The last room the platform sent, or null. */
+      getRoom: function () { return self._pocketRoom || null; },
 
       /**
        * Move every phone to a screen the controller declared.

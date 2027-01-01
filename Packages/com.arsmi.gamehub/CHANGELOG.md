@@ -5,6 +5,16 @@ All notable changes to this package are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.9.0] - 2027-01-01
+
+### Added
+
+- **The Pocket Console room, for your own lobby.** `OnPocketRoom(PocketRoomInfo)` and the
+  `PocketRoom` property give the room code (`Code`, `SpacedCode`), the join link (`JoinUrl`)
+  and a QR of it drawn by the platform (`QrPng()`), so the big screen can show "scan to
+  join" inside the game. Sent when the game is ready and again when the code changes. Needs web
+  SDK 2.8.0; an older platform never sends it, so keep a fallback.
+
 ## [4.8.0] - 2027-01-01
 
 ### Added

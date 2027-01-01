@@ -96,6 +96,10 @@ mergeInto(LibraryManager.library, {
       window.GameHubBridge.pocket.onPlayerLeft(function (payload) {
         window.__gameHubUnitySend("OnGameHubPocketPlayerLeft", payload);
       });
+      // How phones join, for the game's own lobby (4.9.0). Absent on an SDK older than 2.8.0.
+      if (window.GameHubBridge.pocket.onRoom) window.GameHubBridge.pocket.onRoom(function (payload) {
+        window.__gameHubUnitySend("OnGameHubPocketRoom", payload);
+      });
       // Phones in control, or on-screen controls back. Absent on an SDK older than 2.6.0.
       if (window.GameHubBridge.pocket.onControlMode) window.GameHubBridge.pocket.onControlMode(function (payload) {
         window.__gameHubUnitySend("OnGameHubControlMode", payload);

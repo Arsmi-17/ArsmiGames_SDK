@@ -331,6 +331,30 @@ bool ready = hub.PocketSaveReady(2), keeps = hub.PocketSaveSignedIn(2);
 - A write made before a seat's save arrives is kept and applied on top of it when it does.
 - Optional: not a publish requirement. The wiring key is `pocketSave`.
 
+### Showing the join code in your game (2.8.0 / 4.9.0)
+
+The platform shows the room code beside the game, but a lobby that says "scan to join" on the
+big screen itself reads better. The platform sends the room when the game is ready and again
+whenever the code changes:
+
+```csharp
+GameHubBridge.Instance.OnPocketRoom += ShowRoom;
+if (GameHubBridge.Instance.PocketRoom != null) ShowRoom(GameHubBridge.Instance.PocketRoom);
+
+void ShowRoom(GameHubBridge.PocketRoomInfo room)
+{
+    codeLabel.text = room.SpacedCode;            // "400 282"
+    byte[] png = room.QrPng();                   // the platform draws it: no QR library needed
+    if (png == null) return;
+    var qr = new Texture2D(2, 2) { filterMode = FilterMode.Point };
+    if (qr.LoadImage(png)) { Destroy(qrImage.texture); qrImage.texture = qr; }
+}
+```
+
+Web: `sdk.pocket.onRoom(({ code, joinUrl, qr, seats }) => ...)`, where `qr` is a PNG data URL.
+In Studio's test, `joinUrl` is the test link, so a phone that scans it opens your draft.
+A platform older than 2.8.0 sends nothing: keep a "join on your phone" fallback.
+
 ### Seat colours
 
 Seats 1–12 have fixed colours, defined once in `packages/sdk/pocket/manifest.ts` (`SLOT_COLORS`). The
