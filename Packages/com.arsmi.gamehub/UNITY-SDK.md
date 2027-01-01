@@ -63,6 +63,10 @@ brings the music back — check the flag.
 
 ## Saving progress
 
+On a **Pocket Console** game each phone player has their own save: use `PocketGetInt(slot, key)`,
+`PocketSetInt(slot, key, value)` and `OnPocketPlayerData` for them (see "Each player's own save"
+below). `SetItem` / `GetItem` here is the save of the player at the screen.
+
 The full contract, including why each rule exists, is in
 [SAVE-CONTRACT.md](SAVE-CONTRACT.md). The short
 version:
@@ -398,6 +402,50 @@ The `.jslib` subscribes to `gamehub:pocket:input` on every game's behalf, whethe
 C# does anything with it, so the platform cannot tell "supports Pocket Console" from "ignores
 it" by watching JavaScript. Only `OnPocketInput` or `OnPocketMotion` proves it: a game must subscribe to one, and the
 publish gate will not accept a game's Pocket Console support until it does — see below.
+
+### Phones only, while phones are playing (4.7.0)
+
+While **any phone is connected**, the SDK drops the keyboard, mouse, touch and gamepad at the
+computer before your game sees them. Everyone plays on a phone, whether there is one player or
+four. When no phone is connected any more (they left, or dropped and didn't come back), the SDK
+waits **2 minutes**, then gives the on-screen controls back. A phone connecting in that time
+cancels the wait.
+
+No C# is needed for the blocking. Use `PhonesInControl` and `OnPhonesInControlChanged(bool)` to
+show "Use your phone" or to hide a keyboard player. Put Start, Resume and Play again on the phone
+screens, because on-screen UI can't be clicked while phones play.
+
+### Each player's own save (4.8.0)
+
+On a Pocket Console game the big screen is only a display; the players are the phones. So each
+signed-in phone plays on **its own** account's save for your game (progress, coins, what it bought
+in your shop), not on the save of whoever is signed in at the screen. The platform loads it when
+the phone joins, gives it to your game under that player's seat, writes your changes back to that
+player's account a few seconds after each change, and once more when the phone drops or leaves.
+A phone without an account plays on an empty save that lasts the visit.
+
+```js
+hub.pocket.onPlayerData(({ playerSlot, signedIn }) => {   // a seat's save arrived (or was replaced)
+  const save = hub.pocket.playerData(playerSlot);
+  player[playerSlot].coins = Number(save.getItem("coins")) || 0;
+});
+const save = hub.pocket.playerData(2);                     // seat 2's save
+save.isReady(); save.isSignedIn();                         // false: a guest, nothing is kept
+save.setItem("coins", 40); save.removeItem("hat"); save.getAll(); save.clear(); save.flush();
+```
+
+```csharp
+hub.OnPocketPlayerData += (slot, signedIn) => coins[slot] = hub.PocketGetInt(slot, "coins");
+hub.PocketSetInt(2, "coins", 40);      // PocketGetString / PocketSetString / PocketRemove / PocketClear
+bool ready = hub.PocketSaveReady(2), keeps = hub.PocketSaveSignedIn(2);
+```
+
+- Use this, not `data.*` / `SetItem`, for the players of a Pocket game: those are the screen's save.
+- The game must be published with **Save progress: Data Module** (platform save), the same setting
+  as the single-player save. The same rules hold per seat (one whole map, adopt what arrives).
+- Saves follow their player when seats renumber after a leave: seat 3's save becomes seat 2's.
+- A write made before a seat's save arrives is kept and applied on top of it when it does.
+- Optional: not a publish requirement. The wiring key is `pocketSave`.
 
 ### Reading a press
 

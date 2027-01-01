@@ -27,6 +27,9 @@ public class GameHubBridge : MonoBehaviour
     [DllImport("__Internal")] private static extern void GameHubBridge_DataRemoveItem(string key);
     [DllImport("__Internal")] private static extern void GameHubBridge_DataClear();
     [DllImport("__Internal")] private static extern void GameHubBridge_DataFlush();
+    [DllImport("__Internal")] private static extern void GameHubBridge_PocketDataSetItem(int slot, string key, string value);
+    [DllImport("__Internal")] private static extern void GameHubBridge_PocketDataRemoveItem(int slot, string key);
+    [DllImport("__Internal")] private static extern void GameHubBridge_PocketDataFlush(int slot);
     [DllImport("__Internal")] private static extern void GameHubBridge_ShowRewardedAd(string json);
     [DllImport("__Internal")] private static extern void GameHubBridge_CasinoRound(string json);
     [DllImport("__Internal")] private static extern void GameHubBridge_CasinoSeed();
@@ -95,7 +98,8 @@ public class GameHubBridge : MonoBehaviour
             $"\"commercialBreak\":{Bool(OnCommercialBreakFinished != null)}," +
             $"\"leaderboard\":{Bool(_definedLeaderboard)}," +
             $"\"pocket\":{Bool(OnPocketInput != null || OnPocketMotion != null)}," +
-            $"\"pause\":{Bool(OnPauseRequested != null && _calledSetPlaying)}" +
+            $"\"pause\":{Bool(OnPauseRequested != null && _calledSetPlaying)}," +
+            $"\"pocketSave\":{Bool(OnPocketPlayerData != null)}" +
             "}";
 
 #if UNITY_WEBGL && !UNITY_EDITOR
@@ -1315,9 +1319,155 @@ public class GameHubBridge : MonoBehaviour
             at = ReadJsonNumber(json, "at") ?? 0,
         });
     }
-    public void OnGameHubPocketPlayerJoined(string json) => OnPocketPlayerJoined?.Invoke(json ?? "{}");
+    public void OnGameHubPocketPlayerJoined(string json)
+    {
+        // A new person in a seat: whatever was saved there is not theirs.
+        var slot = (int)(ReadJsonNumber(json ?? "", "playerSlot") ?? 0);
+        if (slot > 0) _seatSaves.Remove(slot);
+        OnPocketPlayerJoined?.Invoke(json ?? "{}");
+    }
     public void OnGameHubPocketPlayerReconnected(string json) => OnPocketPlayerReconnected?.Invoke(json ?? "{}");
-    public void OnGameHubPocketPlayerLeft(string json) => OnPocketPlayerLeft?.Invoke(json ?? "{}");
+    public void OnGameHubPocketPlayerLeft(string json)
+    {
+        // Seats above the one that left move down one, saves and all, as the platform renumbers.
+        var slot = (int)(ReadJsonNumber(json ?? "", "playerSlot") ?? 0);
+        if (slot > 0)
+        {
+            var next = new System.Collections.Generic.Dictionary<int, SeatSave>();
+            foreach (var pair in _seatSaves)
+            {
+                if (pair.Key == slot) continue;
+                next[pair.Key > slot ? pair.Key - 1 : pair.Key] = pair.Value;
+            }
+            _seatSaves = next;
+        }
+        OnPocketPlayerLeft?.Invoke(json ?? "{}");
+    }
+
+    // ---- One save per phone player (4.8.0) ---------------------------------------------
+    //
+    // On a Pocket Console game the screen is a display; each signed-in phone plays on its OWN
+    // account's save, not the screen's (that one is SetItem/GetItem above). The platform loads it
+    // when the phone joins and writes it back to that player's account as the game changes it,
+    // and once more when the phone leaves. A guest phone gets an empty save for the session.
+    // Seat numbers follow their player when someone leaves, like everything else in Pocket.
+
+    private class SeatSave
+    {
+        public bool Ready;
+        public bool SignedIn;
+        public System.Collections.Generic.Dictionary<string, string> Data = new System.Collections.Generic.Dictionary<string, string>();
+    }
+
+    private System.Collections.Generic.Dictionary<int, SeatSave> _seatSaves = new System.Collections.Generic.Dictionary<int, SeatSave>();
+
+    /// <summary>A seat's save arrived or was replaced: (playerSlot, signedIn). Re-read that seat.</summary>
+    public event System.Action<int, bool> OnPocketPlayerData;
+
+    private SeatSave Seat(int slot)
+    {
+        if (!_seatSaves.TryGetValue(slot, out var seat)) { seat = new SeatSave(); _seatSaves[slot] = seat; }
+        return seat;
+    }
+
+    /// <summary>True once this seat's save has arrived.</summary>
+    public bool PocketSaveReady(int slot) => _seatSaves.TryGetValue(slot, out var s) && s.Ready;
+
+    /// <summary>False for a guest phone: its save lasts the session and is never kept.</summary>
+    public bool PocketSaveSignedIn(int slot) => _seatSaves.TryGetValue(slot, out var s) && s.SignedIn;
+
+    public string PocketGetString(int slot, string key, string fallback = "")
+    {
+        if (string.IsNullOrEmpty(key) || !_seatSaves.TryGetValue(slot, out var s)) return fallback;
+        return s.Data.TryGetValue(key, out var v) ? v : fallback;
+    }
+
+    public int PocketGetInt(int slot, string key, int fallback = 0)
+    {
+        var raw = PocketGetString(slot, key, null);
+        return int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : fallback;
+    }
+
+    /// <summary>Writes one value to this seat's save. A write before the save arrives is kept and
+    /// applied on top of it once it does.</summary>
+    public void PocketSetString(int slot, string key, string value)
+    {
+        if (slot < 1 || string.IsNullOrEmpty(key)) return;
+        Seat(slot).Data[key] = value ?? "";
+#if UNITY_WEBGL && !UNITY_EDITOR
+        GameHubBridge_PocketDataSetItem(slot, key, value ?? "");
+#else
+        Debug.Log($"[GameHubBridge] PocketSetString {slot} {key}={value}");
+#endif
+    }
+
+    public void PocketSetInt(int slot, string key, int value) =>
+        PocketSetString(slot, key, value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+    public void PocketRemove(int slot, string key)
+    {
+        if (slot < 1 || string.IsNullOrEmpty(key)) return;
+        Seat(slot).Data.Remove(key);
+#if UNITY_WEBGL && !UNITY_EDITOR
+        GameHubBridge_PocketDataRemoveItem(slot, key);
+#else
+        Debug.Log($"[GameHubBridge] PocketRemove {slot} {key}");
+#endif
+    }
+
+    /// <summary>Empties this seat's save (the player's account keeps the empty save).</summary>
+    public void PocketClear(int slot)
+    {
+        if (!_seatSaves.TryGetValue(slot, out var s)) return;
+        foreach (var key in new System.Collections.Generic.List<string>(s.Data.Keys)) PocketRemove(slot, key);
+    }
+
+    /// <summary>Sends this seat's pending writes now. The platform also writes when the phone leaves.</summary>
+    public void PocketFlush(int slot)
+    {
+#if UNITY_WEBGL && !UNITY_EDITOR
+        GameHubBridge_PocketDataFlush(slot);
+#else
+        Debug.Log($"[GameHubBridge] PocketFlush {slot}");
+#endif
+    }
+
+    public void OnGameHubPocketPlayerData(string json)
+    {
+        var slot = (int)(ReadJsonNumber(json ?? "", "playerSlot") ?? 0);
+        if (slot < 1) return;
+        var seat = Seat(slot);
+        seat.Ready = true;
+        seat.SignedIn = ReadJsonBool(json, "signedIn");
+        var map = ReadJsonStringMap(json, "data");
+        if (map != null)
+        {
+            seat.Data.Clear();
+            foreach (var pair in map) seat.Data[pair.Key] = pair.Value;
+        }
+        OnPocketPlayerData?.Invoke(slot, seat.SignedIn);
+    }
+
+    // ---- Phones only, while phones are playing (4.7.0) --------------------------------
+    //
+    // While any phone is connected, the SDK drops keyboard, mouse, touch and gamepad input
+    // before Unity sees it, so nobody at the computer can play along. Nothing to code for that.
+    // When no phone has been connected for 2 minutes, on-screen controls come back.
+    // Use this to show "use your phone" or to bring a keyboard player back.
+
+    /// <summary>True while phones are in control and on-screen input is ignored.</summary>
+    public bool PhonesInControl { get; private set; }
+
+    /// <summary>Phones took control (true), or on-screen controls came back (false).</summary>
+    public event System.Action<bool> OnPhonesInControlChanged;
+
+    public void OnGameHubControlMode(string json)
+    {
+        var phones = ReadJsonString(json, "mode") == "phone";
+        if (phones == PhonesInControl) return;
+        PhonesInControl = phones;
+        OnPhonesInControlChanged?.Invoke(phones);
+    }
     public void OnGameHubLeaderboardSharing(string json) => OnLeaderboardSharing?.Invoke(json ?? "{}");
 
     private static string Escape(string value)

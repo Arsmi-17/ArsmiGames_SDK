@@ -5,6 +5,19 @@ All notable changes to this package are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.8.0] - 2027-01-01
+
+### Added
+
+- **One save per phone player.** On a Pocket Console game each signed-in phone now plays on its
+  own account's save, not the screen's. Read it with `PocketGetString` / `PocketGetInt(slot, key)`,
+  write it with `PocketSetString` / `PocketSetInt` / `PocketRemove` / `PocketClear`, and listen to
+  `OnPocketPlayerData(slot, signedIn)` to know when a seat's save has arrived. The platform writes
+  it to that player's account as it changes and again when the phone leaves. A guest phone gets
+  an empty save for the session (`PocketSaveSignedIn(slot)` is false). Saves move with their
+  player when seats renumber. Needs web SDK 2.7.0 (the ArsmiGames template is updated).
+- Wiring key `pocketSave`, reported when `OnPocketPlayerData` has a listener. Not required.
+
 ## [4.7.0] - 2026-12-31
 
 ### Added
@@ -17,6 +30,11 @@ package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A hidden tab is muted automatically**, on every screen, with no C#: the SDK suspends the
   page's audio and resumes it when the tab is back. The player's mute setting is untouched.
 - `IsPlaying`, `IsPageVisible`, `IsPageFocused` and `OnPageFocusChanged(visible, focused)`.
+
+- **Phones only, while phones are playing.** In a Pocket Console game, while any phone is
+  connected, keyboard, mouse, touch and gamepad input is dropped before Unity sees it, so nobody
+  at the computer plays along. 2 minutes after the last phone has gone, it works again. No C#
+  needed; `PhonesInControl` and `OnPhonesInControlChanged(bool)` tell you when it switches.
 
 ### Changed
 

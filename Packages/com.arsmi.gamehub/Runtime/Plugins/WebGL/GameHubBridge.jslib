@@ -96,6 +96,16 @@ mergeInto(LibraryManager.library, {
       window.GameHubBridge.pocket.onPlayerLeft(function (payload) {
         window.__gameHubUnitySend("OnGameHubPocketPlayerLeft", payload);
       });
+      // Phones in control, or on-screen controls back. Absent on an SDK older than 2.6.0.
+      if (window.GameHubBridge.pocket.onControlMode) window.GameHubBridge.pocket.onControlMode(function (payload) {
+        window.__gameHubUnitySend("OnGameHubControlMode", payload);
+      });
+      // One save per phone player (4.8.0): the seat's whole map goes to C#, which keeps a copy,
+      // so reading a key in Update() never crosses into JS.
+      if (window.GameHubBridge.pocket.onPlayerData) window.GameHubBridge.pocket.onPlayerData(function (payload) {
+        var save = window.GameHubBridge.pocket.playerData(payload.playerSlot);
+        window.__gameHubUnitySend("OnGameHubPocketPlayerData", { playerSlot: payload.playerSlot, signedIn: !!payload.signedIn, data: save.getAll() });
+      });
       if (window.GameHubBridge.leaderboard && window.GameHubBridge.leaderboard.onSharing) window.GameHubBridge.leaderboard.onSharing(function (payload) {
         window.__gameHubUnitySend("OnGameHubLeaderboardSharing", payload);
       });
@@ -153,6 +163,21 @@ mergeInto(LibraryManager.library, {
 
   GameHubBridge_DataFlush: function () {
     window.GameHubBridge && window.GameHubBridge.data && window.GameHubBridge.data.flush();
+  },
+
+  GameHubBridge_PocketDataSetItem: function (slot, keyPtr, valuePtr) {
+    var pocket = window.GameHubBridge && window.GameHubBridge.pocket;
+    if (pocket && pocket.playerData) pocket.playerData(slot).setItem(UTF8ToString(keyPtr), UTF8ToString(valuePtr));
+  },
+
+  GameHubBridge_PocketDataRemoveItem: function (slot, keyPtr) {
+    var pocket = window.GameHubBridge && window.GameHubBridge.pocket;
+    if (pocket && pocket.playerData) pocket.playerData(slot).removeItem(UTF8ToString(keyPtr));
+  },
+
+  GameHubBridge_PocketDataFlush: function (slot) {
+    var pocket = window.GameHubBridge && window.GameHubBridge.pocket;
+    if (pocket && pocket.playerData) pocket.playerData(slot).flush();
   },
 
   GameHubBridge_Emit: function (eventNamePtr, jsonPtr) {

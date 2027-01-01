@@ -1,6 +1,6 @@
 {
   "name": "com.arsmi.gamehub",
-  "version": "4.7.0",
+  "version": "4.8.0",
   "displayName": "Arsmi Games GameHub SDK",
   "description": "Everything a Unity WebGL game needs to talk to the Arsmi Games platform: the postMessage bridge, save data, on-demand player identity, wallet, rewarded and game-break ads, leaderboards, and a guarded WebGL build.",
   "unity": "2021.3",

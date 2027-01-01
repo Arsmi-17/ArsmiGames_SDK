@@ -32,7 +32,7 @@
    * version from here is compared against the platform's own at handshake. Bump it whenever
    * the wire protocol changes.
    */
-  var SDK_VERSION = "2.6.0";
+  var SDK_VERSION = "2.7.0";
 
   /**
    * The wire protocol this SDK speaks, and the only number that answers whether a game and
@@ -67,6 +67,7 @@
     "gamehub:user:state": ["gamehub:user:state"],
     "gamehub:wallet:state": ["gamehub:wallet:state", "gamehub:wallet:changed"],
     "gamehub:ad:state": ["gamehub:ad:state", "gamehub:ad:finished"],
+    "gamehub:pocket:player_data": ["gamehub:pocket:player_data", "gamehub:pocket:player_data_changed"],
   };
 
   /**
@@ -370,6 +371,7 @@
       leaderboard: false,
       pocket: false,      // subscribed to gamehub:pocket:input (a phone as controller)
       pause: false,       // subscribed to onPause AND has said when play runs (setPlaying)
+      pocketSave: false,  // reads each phone player's own save (pocket.onPlayerData)
     };
     // Unity reports its own wiring from C# — the .jslib subscribes to everything on the
     // game's behalf, so inferring from JS handlers there would mark every Unity game as
@@ -403,7 +405,12 @@
       onEnd: function (handler) { return self.on("gamehub:challenge:end", handler); },
     };
     this.pocket = {
-      ready: function (payload) { self.emit("gamehub:pocket:ready", payload || {}); },
+      ready: function (payload) {
+        self.emit("gamehub:pocket:ready", payload || {});
+        // From here on this is a phone game, and the phones-only rule applies.
+        self._controls.pocketGame = true;
+        self._evaluateControls();
+      },
       setControllerSchema: function (payload) { self.emit("gamehub:pocket:schema", payload || {}); },
       onInput: function (handler) { return self.on("gamehub:pocket:input", handler); },
 
@@ -508,6 +515,31 @@
 
       /** The round-over card's Play again: start the next round. */
       onNextRound: function (handler) { return self.on("gamehub:pocket:next_round", handler); },
+
+      /**
+       * "phone" while any phone is connected: the SDK then drops the keyboard, mouse, touch and
+       * gamepad before your game sees them. "screen" otherwise, and again 2 minutes after the
+       * last phone has gone. See _evaluateControls.
+       */
+      getControlMode: function () { return self._controls.mode; },
+
+      /** Fires with the mode now, then on every change: { mode: "phone" | "screen" }. */
+      onControlMode: function (handler) {
+        var unsubscribe = self.on("gamehub:pocket:control_mode", handler);
+        handler({ mode: self._controls.mode });
+        return unsubscribe;
+      },
+
+      /**
+       * One phone player's own save for this game (2.7.0). Every signed-in phone plays on its own
+       * account's progress, not the screen's: read it here and write it back here, per seat.
+       * A guest phone gets an empty save that lasts the session. Same verbs as data.*.
+       * The seat follows its player when the platform renumbers seats after a leave.
+       */
+      playerData: function (slot) { return self._seatSaveApi(slot); },
+
+      /** Fires when a seat's save arrives or is replaced: { playerSlot, signedIn }. */
+      onPlayerData: function (handler) { return self.on("gamehub:pocket:player_data_changed", handler); },
     };
     this.leaderboard = {
       // Declaring a board or posting a score IS using the leaderboard, so both mark it wired.
@@ -950,15 +982,282 @@
     // visibilitychange->hidden is the only event mobile browsers reliably fire.
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", function () {
-        if (document.visibilityState === "hidden") self._flush(false);
+        if (document.visibilityState === "hidden") { self._flush(false); self._flushSeats(); }
       });
     }
     if (typeof window !== "undefined") {
-      window.addEventListener("pagehide", function () { self._flush(false); });
+      window.addEventListener("pagehide", function () { self._flush(false); self._flushSeats(); });
     }
 
     this._watchAttention();
+    this._watchControls();
+    this._watchSeatSaves();
   }
+
+  // ---- Phones only, while phones are playing ----------------------------------------
+  //
+  // A Pocket Console game is played from the phones. While one is connected, a player at the
+  // computer must not be able to play along on the keyboard, a gamepad or the mouse: everyone
+  // holds the same kind of controller, and the seats the phones see are the seats that exist.
+  //
+  // So the SDK drops that input itself, before the game sees it. That reaches every engine,
+  // Unity included, with no game code: keys, mouse and touch are browser events, and the SDK's
+  // listeners are the first on the page because it loads in <head>; gamepads are read through
+  // navigator.getGamepads, which answers "none" in phone mode. Releases still pass, so a key
+  // held at the moment a phone joins cannot stay stuck down in the game.
+  //
+  // When no phone is connected any more (they left, or dropped and never came back), the game
+  // waits PHONES_GONE_MS before handing control back to the screen. A phone that drops usually
+  // comes back within seconds, and a room that switched to the keyboard the instant the last
+  // phone blinked would switch back and forth under its players.
+
+  var PHONES_GONE_MS = 2 * 60 * 1000;
+
+  /** Presses and movement. Releases (keyup, mouseup, pointerup, touchend, ...) are let through. */
+  var SCREEN_INPUT = [
+    "keydown", "keypress",
+    "mousedown", "mousemove", "click", "dblclick", "auxclick", "contextmenu", "wheel",
+    "pointerdown", "pointermove", "touchstart", "touchmove",
+  ];
+
+  GameHubSDK.prototype._watchControls = function () {
+    var self = this;
+    this._controls = { mode: "screen", pocketGame: false, seats: {}, timer: null, guarded: false };
+
+    var seat = function (connected) {
+      return function (payload) {
+        var slot = Math.trunc(Number(payload && payload.playerSlot));
+        if (!(slot >= 1)) return;
+        self._controls.seats[slot] = connected;
+        self._evaluateControls();
+      };
+    };
+    this._onInternal("gamehub:pocket:player_joined", seat(true));
+    this._onInternal("gamehub:pocket:player_reconnected", seat(true));
+    // A dropped phone keeps its seat on the server, but nobody is holding it: it counts as gone.
+    this._onInternal("gamehub:pocket:player_disconnected", seat(false));
+    // A press is proof the phone is there, even if its join was missed (the game loaded late).
+    this._onInternal("gamehub:pocket:input", seat(true));
+    this._onInternal("gamehub:pocket:player_left", function (payload) {
+      var slot = Math.trunc(Number(payload && payload.playerSlot));
+      if (!(slot >= 1)) return;
+      // Later seats move down one, as the platform renumbers them.
+      var next = {};
+      for (var key in self._controls.seats) {
+        var s = Number(key);
+        if (s === slot) continue;
+        next[s > slot ? s - 1 : s] = self._controls.seats[key];
+      }
+      self._controls.seats = next;
+      self._evaluateControls();
+    });
+  };
+
+  // ---- Pocket Console: one save per phone player (2.7.0) ---------------------------------------
+  //
+  // The platform loads each signed-in phone's own save and sends it as gamehub:pocket:player_data;
+  // writes go back as gamehub:pocket:player_data_set, one seat at a time, to that player's account.
+  // Writes made before a seat's save arrives are replayed on top of it once it does, so a game
+  // that sets something on join does not lose it, and does not overwrite the save either.
+
+  GameHubSDK.prototype._watchSeatSaves = function () {
+    var self = this;
+    this._seatSaves = {};
+
+    var slotOf = function (payload) {
+      var slot = Math.trunc(Number(payload && payload.playerSlot));
+      return slot >= 1 ? slot : 0;
+    };
+    var drop = function (slot) {
+      var seat = self._seatSaves[slot];
+      if (seat && seat.timer) clearTimeout(seat.timer);
+    };
+
+    // A new person in a seat: whatever was there is not theirs.
+    this._onInternal("gamehub:pocket:player_joined", function (payload) {
+      var slot = slotOf(payload);
+      if (!slot) return;
+      drop(slot);
+      delete self._seatSaves[slot];
+    });
+    this._onInternal("gamehub:pocket:player_left", function (payload) {
+      var slot = slotOf(payload);
+      if (!slot) return;
+      // Written by the platform as the phone left; here it only has to move the others down.
+      drop(slot);
+      var next = {};
+      for (var key in self._seatSaves) {
+        var s = Number(key);
+        if (s === slot) continue;
+        next[s > slot ? s - 1 : s] = self._seatSaves[key];
+      }
+      self._seatSaves = next;
+    });
+    this._onInternal("gamehub:pocket:player_data", function (payload) {
+      var slot = slotOf(payload);
+      if (!slot || !isObject(payload.data)) return;
+      var seat = self._seatSave(slot);
+      var first = !seat.loaded;
+      var before = self._hash(seat.cache);
+      seat.loaded = true;
+      seat.signedIn = !!payload.signedIn;
+      if (typeof payload.mode === "string") seat.mode = payload.mode;
+      seat.cache = Object.assign({}, payload.data);
+      var rev = Number(payload.rev);
+      if (Number.isFinite(rev) && rev >= 0) seat.rev = rev;
+      if (typeof payload.updatedAt === "string" || payload.updatedAt === null) seat.updatedAt = payload.updatedAt;
+      seat.lastSentHash = self._hash(seat.cache);
+      var early = seat.early;
+      seat.early = [];
+      for (var i = 0; i < early.length; i++) {
+        if (early[i].value === null) delete seat.cache[early[i].key];
+        else seat.cache[early[i].key] = early[i].value;
+      }
+      if (early.length) self._scheduleSeatFlush(slot);
+      if (first || self._hash(seat.cache) !== before) {
+        self._dispatch("gamehub:pocket:player_data_changed", { playerSlot: slot, signedIn: seat.signedIn });
+      }
+    });
+    this._onInternal("gamehub:pocket:player_data_error", function (payload) {
+      var message = (payload && payload.message) || "Player save failed.";
+      if (console && console.warn) console.warn("[GameHubSDK] pocket.playerData(" + slotOf(payload) + "): " + message);
+      self._dispatch("gamehub:pocket:player_data_failed", { playerSlot: slotOf(payload), message: message });
+    });
+  };
+
+  GameHubSDK.prototype._seatSave = function (slot) {
+    if (!this._seatSaves[slot]) {
+      this._seatSaves[slot] = { cache: {}, rev: 0, updatedAt: null, loaded: false, signedIn: false, mode: "sdk", early: [], timer: null, lastSentHash: null };
+    }
+    return this._seatSaves[slot];
+  };
+
+  GameHubSDK.prototype._seatSaveApi = function (slot) {
+    var self = this;
+    slot = Math.trunc(Number(slot));
+    var valid = slot >= 1;
+    if (!valid) this.log("warn", "pocket.playerData ignored: slot must be a whole number of 1 or more", { slot: slot });
+    var seat = function () { return valid ? self._seatSave(slot) : null; };
+    var write = function (key, value) {
+      var s = seat();
+      if (!s) return;
+      key = String(key);
+      if (value === null) delete s.cache[key];
+      else s.cache[key] = String(value);
+      if (!s.loaded) s.early.push({ key: key, value: value === null ? null : String(value) });
+      else self._scheduleSeatFlush(slot);
+    };
+    return {
+      getItem: function (key) {
+        var s = seat();
+        var value = s ? s.cache[String(key)] : undefined;
+        return value === undefined ? null : value;
+      },
+      setItem: function (key, value) { write(key, String(value)); },
+      removeItem: function (key) { write(key, null); },
+      keys: function () { var s = seat(); return s ? Object.keys(s.cache) : []; },
+      getAll: function () { var s = seat(); return s ? Object.assign({}, s.cache) : {}; },
+      clear: function () {
+        var s = seat();
+        if (!s) return;
+        for (var key in s.cache) write(key, null);
+      },
+      flush: function () { if (valid) self._flushSeat(slot, true); },
+      isReady: function () { var s = seat(); return !!(s && s.loaded); },
+      /** false for a guest phone: its save lasts the session and is never kept. */
+      isSignedIn: function () { var s = seat(); return !!(s && s.signedIn); },
+      rev: function () { var s = seat(); return s ? s.rev : 0; },
+    };
+  };
+
+  GameHubSDK.prototype._scheduleSeatFlush = function (slot) {
+    var self = this;
+    var seat = this._seatSaves[slot];
+    if (!seat || seat.timer) return;
+    // The platform waits 3 s more before writing; this only coalesces a burst of setItem calls.
+    seat.timer = setTimeout(function () { seat.timer = null; self._flushSeat(self._seatSlotOf(seat), false); }, 500);
+  };
+
+  /** The seat's number now: it may have moved down since the timer was set. */
+  GameHubSDK.prototype._seatSlotOf = function (seat) {
+    for (var key in this._seatSaves) if (this._seatSaves[key] === seat) return Number(key);
+    return 0;
+  };
+
+  GameHubSDK.prototype._flushSeat = function (slot, force) {
+    var seat = slot ? this._seatSaves[slot] : null;
+    if (!seat || !seat.loaded || seat.mode !== "sdk") return;
+    if (seat.timer) { clearTimeout(seat.timer); seat.timer = null; }
+    var hash = this._hash(seat.cache);
+    if (!force && hash === seat.lastSentHash) return;
+    seat.lastSentHash = hash;
+    // Every write carries a higher rev: the platform keeps only what is newer than it has.
+    seat.rev += 1;
+    this.emit("gamehub:pocket:player_data_set", { playerSlot: slot, data: Object.assign({}, seat.cache), rev: seat.rev });
+  };
+
+  /** Sends every seat's pending writes now (the page is being hidden or closed). */
+  GameHubSDK.prototype._flushSeats = function () {
+    for (var key in this._seatSaves || {}) this._flushSeat(Number(key), false);
+  };
+
+  GameHubSDK.prototype._phonesConnected = function () {
+    var n = 0;
+    for (var key in this._controls.seats) if (this._controls.seats[key]) n++;
+    return n;
+  };
+
+  GameHubSDK.prototype._evaluateControls = function () {
+    var controls = this._controls;
+    if (this.destroyed) return;
+    if (controls.pocketGame && this._phonesConnected() > 0) {
+      if (controls.timer) { clearTimeout(controls.timer); controls.timer = null; }
+      this._setControlMode("phone");
+      return;
+    }
+    if (controls.mode !== "phone" || controls.timer) return;
+    var self = this;
+    controls.timer = setTimeout(function () {
+      controls.timer = null;
+      if (self.destroyed || self._phonesConnected() > 0) return;
+      self._setControlMode("screen");
+    }, PHONES_GONE_MS);
+  };
+
+  GameHubSDK.prototype._setControlMode = function (mode) {
+    if (this._controls.mode === mode) return;
+    this._controls.mode = mode;
+    if (mode === "phone") this._guardScreenInput();
+    this.log("info", mode === "phone"
+      ? "Phones are in control: keyboard, mouse and gamepad are ignored"
+      : "No phone for 2 minutes: on-screen controls are back");
+    this._dispatch("gamehub:pocket:control_mode", { mode: mode });
+  };
+
+  /** Installed once, the first time phones take control; does nothing in screen mode. */
+  GameHubSDK.prototype._guardScreenInput = function () {
+    if (this._controls.guarded || typeof window === "undefined" || !window.addEventListener) return;
+    this._controls.guarded = true;
+    var self = this;
+    var drop = function (event) {
+      // Only what a person did. An event the game makes itself is the game's business.
+      if (self._controls.mode !== "phone" || !event || event.isTrusted === false) return;
+      event.stopImmediatePropagation();
+    };
+    for (var i = 0; i < SCREEN_INPUT.length; i++) {
+      window.addEventListener(SCREEN_INPUT[i], drop, { capture: true, passive: true });
+    }
+    var nav = typeof navigator !== "undefined" ? navigator : null;
+    if (nav && typeof nav.getGamepads === "function") {
+      var original = nav.getGamepads.bind(nav);
+      var guarded = function () { return self._controls.mode === "phone" ? [] : original(); };
+      try {
+        Object.defineProperty(nav, "getGamepads", { value: guarded, configurable: true, writable: true });
+      } catch (_) {
+        try { nav.getGamepads = guarded; } catch (__) { /* a browser that will not let us; keys and mouse still are */ }
+      }
+    }
+  };
 
   // ---- When the player looks away ------------------------------------------
   //
@@ -1466,6 +1765,9 @@
 
   GameHubSDK.prototype.destroy = function () {
     this.destroyed = true;
+    for (var seatKey in this._seatSaves || {}) {
+      if (this._seatSaves[seatKey].timer) clearTimeout(this._seatSaves[seatKey].timer);
+    }
     this._userRequestId = null;
     if (this._userFetch) {
       clearTimeout(this._userFetch.timer);
@@ -1479,6 +1781,7 @@
     }
     this.handlers = {};
     if (this._attn && this._attn.blurTimer) clearTimeout(this._attn.blurTimer);
+    if (this._controls && this._controls.timer) clearTimeout(this._controls.timer);
     if (this._connectionTimer) {
       clearTimeout(this._connectionTimer);
       this._connectionTimer = null;
@@ -1584,6 +1887,7 @@
     "gamehub:audio:muted": "mute",
     "gamehub:pocket:input": "pocket",
     "gamehub:pocket:motion": "pocket",
+    "gamehub:pocket:player_data_changed": "pocketSave",
   };
 
   GameHubSDK.prototype._wire = function (name) {
